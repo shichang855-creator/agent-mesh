@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""End-to-end check of the hub and the client against a throwaway hub on a spare port.
+
+    python3 test_mesh.py
+
+Nothing here touches the real hub, config or any agent's settings.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PORT = 18799
+tmp = Path(tempfile.mkdtemp(prefix="meshtest-"))
+db = tmp / "mesh.db"
+passed = failed = 0
+
+
+def check(what, ok, detail=""):
+    global passed, failed
+    if ok:
+        passed += 1
+    else:
+        failed += 1
+    print("%s %s%s" % ("ok  " if ok else "FAIL", what, "" if ok else "  <- " + str(detail)[:300]))
+
+
+def hub(*args):
+    return subprocess.run([sys.executable, str(HERE / "mesh_hub.py"), "--db", str(db)] + list(args),
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+
+
+def cfg_for(owner, token):
+    path = tmp / ("%s.json" % owner)
+    path.write_text(json.dumps({"hub": "http://127.0.0.1:%d" % PORT, "owner": owner, "token": token}))
+    return str(path)
+
+
+def mesh(who, *args, stdin=None, owner="alice"):
+    """Run the client as a given session: who is client:name or client:name:ext."""
+    parts = who.split(":")
+    env = dict(os.environ, MESH_CONFIG=CFG[owner], MESH_STATE=str(tmp / "state"),
+               MESH_CLIENT=parts[0], MESH_NAME=parts[1], MESH_EXT_ID=parts[2] if len(parts) > 2 else "")
+    out = subprocess.run([sys.executable, str(HERE / "mesh.py")] + list(args), input=stdin, env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    return out.returncode, out.stdout.strip(), out.stderr.strip()
+
+
+server = subprocess.Popen([sys.executable, str(HERE / "mesh_hub.py"), "--db", str(db), "serve", "--port", str(PORT)],
+                          stderr=subprocess.DEVNULL)
+try:
+    for _ in range(50):
+        try:
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                "http://127.0.0.1:%d/health" % PORT, timeout=1).read()
+            break
+        except Exception:
+            time.sleep(0.1)
+    CFG = {"alice": cfg_for("alice", hub("owner", "add", "alice").stdout.strip()),
+           "bob": cfg_for("bob", hub("owner", "add", "bob").stdout.strip())}
+    stored = b"".join(f.read_bytes() for f in tmp.glob("mesh.db*"))     # main file and write-ahead log
+    check("token is not stored in clear", b"alice" in stored and
+          json.load(open(CFG["alice"]))["token"].encode() not in stored)
+
+    code, out, err = mesh("claude:cowork:c1", "whoami")
+    check("register a Claude session", code == 0 and "alice/claude:cowork" in out, out + err)
+    code, out, err = mesh("agy:ms4:a1", "whoami")
+    check("register an agy session", "alice/agy:ms4" in out, out + err)
+    mesh("claude:ms4:c2", "whoami")
+
+    code, out, err = mesh("claude:cowork:c1", "send", "ms4", "hello")
+    check("a bare name shared by two sessions is refused with both addresses",
+          code == 1 and "alice/claude:ms4" in err and "alice/agy:ms4" in err, err)
+    code, out, err = mesh("claude:cowork:c1", "send", "agy:ms4", "第一条：你好 agy")
+    check("send to agy:ms4", code == 0 and "alice/agy:ms4" in out, out + err)
+    code, out, err = mesh("claude:ms4:c2", "inbox")
+    check("the Claude session with the same name does not get it", "没有新消息" in out, out)
+    code, out, err = mesh("agy:ms4:a1", "inbox", "--peek")
+    check("agy:ms4 sees it (peek)", "你好 agy" in out and "同一位主人" in out and "直接查、直接答" in out, out)
+    code, out, err = mesh("agy:ms4:a1", "inbox")
+    code2, out2, _ = mesh("agy:ms4:a1", "inbox")
+    check("read once, then gone", "你好 agy" in out and "没有新消息" in out2, out2)
+    code, out, err = mesh("agy:ms4:a1", "send", "cowork", "收到，这是回复", "--reply", "1")
+    code, out, err = mesh("claude:cowork:c1", "hook", "claude-prompt", stdin="{}")
+    check("Claude prompt hook prints the reply as plain text", "这是回复" in out and "回复 #1" in out, out + err)
+    code, out, err = mesh("claude:cowork:c1", "history", "--with", "agy:ms4")
+    check("history shows both directions", "你好 agy" in out and "这是回复" in out, out)
+
+    mesh("claude:cowork:c1", "send", "agy:ms4", "第二条：给钩子的")
+    code, out, err = mesh("agy:ms4:a1", "hook", "agy-pre", stdin=json.dumps({"conversationId": "a1"}))
+    step = json.loads(out)["injectSteps"][0]["systemMessage"]
+    check("agy hook returns a plain injected system message",
+          "给钩子的" in step["systemMessage"] and list(step) == ["systemMessage"], out)
+    code, out, err = mesh("agy:ms4:a1", "hook", "agy-pre", stdin=json.dumps({"conversationId": "a1"}))
+    check("agy hook with nothing new returns {}", out == "{}", out)
+
+    mesh("claude:cowork:c1", "send", "@alice", "发给主人的任意会话")
+    code, out, err = mesh("claude:cowork:c1", "inbox")
+    check("the sender does not receive its own @owner message", "没有新消息" in out, out)
+    code, out, err = mesh("agy:ms4:a1", "inbox")
+    check("another session of the owner does", "任意会话" in out, out)
+
+    mesh("claude:cowork:c1", "send", "agy:ms4", "改名前发的")
+    code, out, err = mesh("agy:blood-sugar:a1", "inbox")
+    check("unread mail follows a renamed session (same native id)", "改名前发的" in out, out + err)
+    code, out, err = mesh("claude:cowork:c1", "who")
+    check("the old name is gone from the list", "agy:blood-sugar" in out and "agy:ms4" not in out, out)
+
+    code, out, err = mesh("cli:bob-laptop", "send", "alice/claude:cowork", "别人发来的", owner="bob")
+    check("another owner can write by default", code == 0, out + err)
+    code, out, err = mesh("claude:cowork:c1", "inbox")
+    check("and it carries the rule for other owners", "别人的会话" in out and "bob/cli:bob-laptop" in out and "先告诉主人" in out, out)
+    hub("owner", "accept", "alice", "owner")
+    code, out, err = mesh("cli:bob-laptop", "send", "alice/claude:cowork", "再发一次", owner="bob")
+    check("accept=owner refuses other owners", code == 1 and "does not accept" in err, out + err)
+    hub("owner", "accept", "alice", "all")
+
+    started = time.time()
+    waiter = subprocess.Popen(
+        [sys.executable, str(HERE / "mesh.py"), "wait", "--timeout", "30"], stdout=subprocess.PIPE,
+        universal_newlines=True,
+        env=dict(os.environ, MESH_CONFIG=CFG["alice"], MESH_STATE=str(tmp / "state"), MESH_CLIENT="agy",
+                 MESH_NAME="blood-sugar", MESH_EXT_ID="a1"))
+    time.sleep(1.5)
+    mesh("claude:cowork:c1", "send", "blood-sugar", "把等待的人叫醒")
+    out = waiter.communicate(timeout=20)[0]
+    check("wait returns as soon as a message arrives (%.1fs)" % (time.time() - started - 1.5),
+          "叫醒" in out and time.time() - started < 6, out)
+
+    started = time.time()
+    code, out, err = mesh("cli:bob-laptop", "wait", "--timeout", "3", owner="bob")
+    check("wait gives up at its timeout", "没有新消息" in out and time.time() - started < 40, out)
+
+    for i in range(31):
+        code, out, err = mesh("claude:spammer:c9", "send", "blood-sugar", "n%d" % i)
+    check("the 31st message in ten minutes is refused", code == 1 and "stop and wait" in err, err)
+
+    lines = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+              "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},
+             {"jsonrpc": "2.0", "method": "notifications/initialized"},
+             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mesh_send", "arguments": {"to": "agy:blood-sugar", "text": "来自 MCP 工具"}}},
+             {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "mesh_sessions", "arguments": {}}},
+             {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "mesh_send", "arguments": {"to": "nobody", "text": "x"}}},
+             {"jsonrpc": "2.0", "id": 6, "method": "resources/list"}]
+    code, out, err = mesh("claude:cowork:c1", "mcp", stdin="\n".join(json.dumps(x) for x in lines) + "\n")
+    got = {r["id"]: r for r in (json.loads(x) for x in out.splitlines())}
+    check("MCP initialize", got[1]["result"]["serverInfo"]["name"] == "agent-mesh" and "instructions" in got[1]["result"], out)
+    check("MCP lists six tools", len(got[2]["result"]["tools"]) == 6, got[2])
+    check("MCP send works", "已发给 alice/agy:blood-sugar" in got[3]["result"]["content"][0]["text"], got[3])
+    check("MCP sessions marks this session", "本会话" in got[4]["result"]["content"][0]["text"], got[4])
+    check("MCP reports a bad address as a tool error", got[5]["result"]["isError"] is True, got[5])
+    check("MCP rejects unknown methods", got[6]["error"]["code"] == -32601, got[6])
+    code, out, err = mesh("claude:cowork:c1", "who")
+    check("the session goes offline when the MCP server ends", "○ alice/claude:cowork" in out, out)
+
+    code, out, err = mesh("cli:bob-laptop", "who", owner="bob")
+    code2, out2, _ = mesh("cli:bob-laptop", "who", "-a", owner="bob")
+    hub("forget", "alice/claude:spammer")
+    check("a session without a name of its own is listed only while online",
+          "bob/cli:bob-laptop" in out and "bob/cli:bob-laptop" in out2, out)
+    import sqlite3
+    side = sqlite3.connect(str(db))
+    side.execute("UPDATE sessions SET last_seen=last_seen-600 WHERE client='cli'")
+    side.commit()
+    side.close()
+    code, out, err = mesh("claude:cowork:c1", "who")
+    code2, out2, _ = mesh("claude:cowork:c1", "who", "-a")
+    check("and drops out of the list once offline, but not out of -a",
+          "bob-laptop" not in out and "bob-laptop" in out2 and "spammer" not in out2, out)
+
+    code, out, err = mesh("claude:cowork:c1", "invite")
+    invite = out.split("邀请码：")[1].split()[0]
+    newcfg = tmp / "newmachine.json"
+    env = dict(os.environ, MESH_CONFIG=str(newcfg), MESH_STATE=str(tmp / "state"), MESH_CLIENT="cli", MESH_NAME="new-box", MESH_EXT_ID="")
+    def fresh(*args):
+        out = subprocess.run([sys.executable, str(HERE / "mesh.py")] + list(args), env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        return out.returncode, out.stdout.strip(), out.stderr.strip()
+    code, out, err = fresh("join", invite.lower().replace("-", " "), "--hub", "http://127.0.0.1:%d" % PORT)
+    made = json.load(open(str(newcfg))) if newcfg.exists() else {}
+    check("an invite code lets a new machine join and get its own token",
+          code == 0 and made.get("owner") == "alice" and made.get("token") not in (None, json.load(open(CFG["alice"]))["token"]), out + err)
+    code, out, err = fresh("whoami")
+    check("the joined machine acts as the same owner", "alice/cli:new-box" in out, out + err)
+    code, out, err = fresh("join", invite, "--hub", "http://127.0.0.1:%d" % PORT, "--force")
+    check("the same code cannot be used twice", code == 1 and "already used" in err, out + err)
+    code, out, err = fresh("join", "AAAA-BBBB-CCCC", "--hub", "http://127.0.0.1:%d" % PORT, "--force")
+    check("an unknown code is refused", code == 1 and "not known" in err, out + err)
+    made2 = hub("invite", "carol", "--create").stdout.split()[0]
+    carolcfg = tmp / "carol.json"
+    env = dict(env, MESH_CONFIG=str(carolcfg))
+    code, out, err = fresh("join", made2, "--hub", "http://127.0.0.1:%d" % PORT)
+    check("the hub owner can invite a new person", code == 0 and json.load(open(str(carolcfg)))["owner"] == "carol", out + err)
+    check("the hub lists machines that joined", "joined" in hub("machines", "carol").stdout, hub("machines", "carol").stdout)
+    label = hub("machines", "carol").stdout.split("  ")[0].strip()
+    hub("machines", "carol", "--revoke", label)
+    env = dict(env, MESH_CONFIG=str(carolcfg))
+    code, out, err = fresh("whoami")
+    check("a revoked machine is cut off", code == 1 and "unknown token" in err, out + err)
+    hub("owner", "rotate", "alice")
+    env = dict(env, MESH_CONFIG=str(newcfg))
+    code, out, err = fresh("whoami")
+    check("rotating an owner's token also cuts off machines that joined by invite", code == 1 and "unknown token" in err, out + err)
+
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
+    conn.putrequest("POST", "/v1/whoami")
+    conn.putheader("Content-Length", "abc")
+    conn.endheaders()
+    check("a bad Content-Length gets 400", conn.getresponse().status == 400)
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
+    conn.request("POST", "/v1/whoami", body="{}", headers={"Authorization": "Bearer wrong"})
+    check("a wrong token gets 401", conn.getresponse().status == 401)
+    check("audit log lists messages", "UNREAD" in hub("log").stdout or "read by" in hub("log").stdout)
+finally:
+    server.terminate()
+print("\n%d passed, %d failed" % (passed, failed))
+sys.exit(1 if failed else 0)

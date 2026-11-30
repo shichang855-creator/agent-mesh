@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+"""agent-mesh hub: the exchange node that agent sessions register with.
+
+One small HTTP+JSON service backed by SQLite. Python >= 3.8, standard library
+only, so it runs on the lab server as it is. It binds to 127.0.0.1 and is
+reached through SSH port forwarding; the bearer token says which owner a
+caller is, because every account on a shared server can reach localhost.
+
+    mesh_hub.py serve                      run the hub
+    mesh_hub.py owner add NAME             create an owner, print the token once
+    mesh_hub.py owner list|disable|enable|rotate|accept ...
+    mesh_hub.py invite NAME [--create]     one-time code that lets a new machine or person join
+    mesh_hub.py machines NAME              machines that joined by invite; --revoke LABEL cuts one off
+    mesh_hub.py sessions                   who is registered
+    mesh_hub.py log [-n 50]                message audit trail
+
+Messages are text only and are never deleted: the messages table is the audit
+log. A token is stored as its SHA-256, never in clear.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "0.1.0"
+DEFAULT_PORT = 18765
+DEFAULT_DB = os.path.expanduser("~/agent_mesh/mesh.db")
+ONLINE_SECS = 90          # a session is online if it was heard from this recently
+ACTIVE_DAYS = 14          # older sessions drop out of lists and bare-name lookup
+INVITE_MINUTES = 15       # how long an invite code can be used
+INVITE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"    # no 0/O, 1/I/L
+JOIN_FAILS, JOIN_WINDOW = 20, 600    # wrong codes tolerated per window (s) before joining pauses
+MAX_BODY = 8000           # characters per message
+RATE_N, RATE_WINDOW = 30, 600   # at most N messages per sender session per window (s)
+
+OWNER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+CLIENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,15}$")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS owners(
+  name TEXT PRIMARY KEY, token_sha TEXT UNIQUE NOT NULL,
+  accept TEXT NOT NULL DEFAULT 'all', disabled INTEGER NOT NULL DEFAULT 0,
+  created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(
+  owner TEXT NOT NULL, client TEXT NOT NULL, name TEXT NOT NULL, ext_id TEXT,
+  host TEXT, model TEXT, cwd TEXT, note TEXT, state TEXT,
+  first_seen REAL NOT NULL, last_seen REAL NOT NULL, gone INTEGER NOT NULL DEFAULT 0,
+  ephemeral INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(owner, client, name));
+CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
+  from_owner TEXT NOT NULL, from_client TEXT NOT NULL, from_name TEXT NOT NULL,
+  to_owner TEXT NOT NULL, to_client TEXT, to_name TEXT,
+  body TEXT NOT NULL, reply_to INTEGER, read_ts REAL, read_by TEXT);
+CREATE INDEX IF NOT EXISTS messages_unread ON messages(to_owner, read_ts);
+CREATE TABLE IF NOT EXISTS tokens(
+  token_sha TEXT PRIMARY KEY, owner TEXT NOT NULL, label TEXT, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS invites(
+  code_sha TEXT PRIMARY KEY, owner TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL,
+  used REAL, used_by TEXT);
+CREATE TABLE IF NOT EXISTS events(ts REAL NOT NULL, owner TEXT, kind TEXT NOT NULL, detail TEXT);
+"""
+
+
+class Refused(Exception):
+    def __init__(self, status, message):
+        Exception.__init__(self, message)
+        self.status = status
+        self.message = message
+
+
+def sha(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def clean_name(value, what="name"):
+    """A session name: any text up to 64 characters, without the address punctuation."""
+    if not isinstance(value, str):
+        raise Refused(400, "%s must be text" % what)
+    value = re.sub(r"[\x00-\x1f\x7f]", " ", value).strip()
+    value = value.replace("/", "-").replace(":", "-").lstrip("@").strip()
+    if not value:
+        raise Refused(400, "%s is empty" % what)
+    return value[:64]
+
+
+def clean_client(value):
+    value = (value or "cli").strip().lower()
+    if not CLIENT_RE.match(value):
+        raise Refused(400, "client must match %s" % CLIENT_RE.pattern)
+    return value
+
+
+def label(owner, client, name):
+    if name is None:
+        return "@%s" % owner
+    return "%s/%s:%s" % (owner, client, name)
+
+
+class Store:
+    def __init__(self, path):
+        folder = os.path.dirname(os.path.abspath(path))
+        if not os.path.isdir(folder):
+            os.makedirs(folder, mode=0o700)
+        self.db = sqlite3.connect(path, check_same_thread=False, timeout=30)
+        self.db.row_factory = sqlite3.Row
+        self.lock = threading.RLock()
+        self.arrived = threading.Condition(self.lock)   # notified whenever a message is stored
+        with self.lock:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.executescript(SCHEMA)
+            have = [row[1] for row in self.db.execute("PRAGMA table_info(sessions)")]
+            if "ephemeral" not in have:      # database created before this column existed
+                self.db.execute("ALTER TABLE sessions ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0")
+            self.db.commit()
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+    # ---- owners -------------------------------------------------------------
+    def owner_for(self, token):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT name, disabled, accept FROM owners WHERE token_sha=?", (sha(token),)).fetchone()
+            if row is None:      # a token a machine got by joining with an invite code
+                row = self.db.execute(
+                    "SELECT o.name, o.disabled, o.accept FROM tokens t JOIN owners o ON o.name=t.owner "
+                    "WHERE t.token_sha=?", (sha(token),)).fetchone()
+        if row is None:
+            return None
+        return dict(row)
+
+    def event(self, owner, kind, detail=""):
+        with self.lock:
+            self.db.execute("INSERT INTO events VALUES(?,?,?,?)", (time.time(), owner, kind, detail[:500]))
+            self.db.commit()
+
+    def add_owner(self, name):
+        if not OWNER_RE.match(name):
+            raise Refused(400, "owner name must match %s" % OWNER_RE.pattern)
+        token = secrets.token_urlsafe(32)
+        with self.lock:
+            if self.db.execute("SELECT 1 FROM owners WHERE name=?", (name,)).fetchone():
+                raise Refused(409, "owner %s already exists (use rotate for a new token)" % name)
+            self.db.execute("INSERT INTO owners(name, token_sha, created) VALUES(?,?,?)",
+                            (name, sha(token), time.time()))
+            self.db.commit()
+        self.event(name, "owner-add")
+        return token
+
+    def rotate_owner(self, name):
+        """A new first token; every token handed out through invites stops working too."""
+        token = secrets.token_urlsafe(32)
+        with self.lock:
+            done = self.db.execute("UPDATE owners SET token_sha=? WHERE name=?", (sha(token), name)).rowcount
+            self.db.execute("DELETE FROM tokens WHERE owner=?", (name,))
+            self.db.commit()
+        if not done:
+            raise Refused(404, "no owner %s" % name)
+        self.event(name, "owner-rotate")
+        return token
+
+    # ---- joining with an invite code ---------------------------------------------
+    @staticmethod
+    def _code_key(code):
+        return sha(re.sub(r"[^A-Z0-9]", "", str(code).upper()))
+
+    def invite(self, owner, minutes=None, create=False):
+        """A one-time code for this owner. Whoever presents it once, before it expires, gets a
+        token of their own for the owner; the code itself is stored only as a hash."""
+        minutes = max(1, min(int(minutes or INVITE_MINUTES), 24 * 60))
+        with self.lock:
+            known = self.db.execute("SELECT disabled FROM owners WHERE name=?", (owner,)).fetchone()
+        if known is None:
+            if not create:
+                raise Refused(404, "no owner %s (add --create to make one)" % owner)
+            self.add_owner(owner)       # its first token is discarded: the person joins with the code
+        elif known["disabled"]:
+            raise Refused(403, "owner %s is disabled" % owner)
+        raw = "".join(secrets.choice(INVITE_ALPHABET) for _ in range(12))
+        code = "-".join(raw[i:i + 4] for i in (0, 4, 8))
+        now = time.time()
+        with self.lock:
+            self.db.execute("DELETE FROM invites WHERE expires<? OR used IS NOT NULL", (now - 86400,))
+            self.db.execute("INSERT INTO invites(code_sha, owner, created, expires) VALUES(?,?,?,?)",
+                            (self._code_key(code), owner, now, now + minutes * 60))
+            self.db.commit()
+        self.event(owner, "invite", "%d min" % minutes)
+        return {"code": code, "owner": owner, "minutes": minutes}
+
+    def join(self, code, label):
+        now = time.time()
+        with self.lock:
+            fails = self.db.execute("SELECT COUNT(*) FROM events WHERE kind='join-fail' AND ts>?",
+                                    (now - JOIN_WINDOW,)).fetchone()[0]
+            if fails >= JOIN_FAILS:
+                raise Refused(429, "too many wrong invite codes; joining is paused for a few minutes")
+            row = self.db.execute("SELECT owner, expires, used FROM invites WHERE code_sha=?",
+                                  (self._code_key(code),)).fetchone()
+            if row is None or row["used"] is not None or row["expires"] < now:
+                why = "unknown" if row is None else "used" if row["used"] is not None else "expired"
+                self.db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, None, "join-fail", why))
+                self.db.commit()
+                raise Refused(403, "this invite code is %s; ask for a new one" % (
+                    "not known" if row is None else "already used" if why == "used" else "expired"))
+            token = secrets.token_urlsafe(32)
+            label = re.sub(r"[\x00-\x1f\x7f]", " ", str(label or ""))[:80]
+            self.db.execute("UPDATE invites SET used=?, used_by=? WHERE code_sha=?",
+                            (now, label, self._code_key(code)))
+            self.db.execute("INSERT INTO tokens(token_sha, owner, label, created) VALUES(?,?,?,?)",
+                            (sha(token), row["owner"], label, now))
+            self.db.commit()
+        self.event(row["owner"], "join", label)
+        return {"owner": row["owner"], "token": token}
+
+    def set_owner(self, name, **fields):
+        with self.lock:
+            for key, value in fields.items():
+                if key not in ("disabled", "accept"):
+                    raise Refused(400, "cannot set %s" % key)
+                done = self.db.execute("UPDATE owners SET %s=? WHERE name=?" % key, (value, name)).rowcount
+                if not done:
+                    raise Refused(404, "no owner %s" % name)
+            self.db.commit()
+        self.event(name, "owner-set", json.dumps(fields))
+
+    # ---- sessions -----------------------------------------------------------
+    def register(self, owner, client, name, info):
+        """Upsert a session. The native session id (ext_id) is what stays the same when the
+        user renames a conversation, so a new name under a known ext_id is a rename: the row
+        and its unread mail move to the new name. info["offline"] records a session that
+        exists but is not connected (pre-registration), without marking it online.
+        info["ephemeral"] marks a session with no name of its own (a headless run, an untitled
+        conversation, a person at a terminal): it is listed only while it is online."""
+        now = time.time()
+        ext = info.get("ext_id")
+        offline = bool(info.get("offline"))
+        brief = 1 if info.get("ephemeral") else 0
+        with self.lock:
+            if ext:
+                old = self.db.execute(
+                    "SELECT name FROM sessions WHERE owner=? AND client=? AND ext_id=? AND name<>?",
+                    (owner, client, ext, name)).fetchone()
+                if old:
+                    self._rename(owner, client, old["name"], name)
+            had = self.db.execute("SELECT 1 FROM sessions WHERE owner=? AND client=? AND name=?",
+                                  (owner, client, name)).fetchone()
+            if had and offline:
+                self.db.execute("UPDATE sessions SET ext_id=COALESCE(?, ext_id) "
+                                "WHERE owner=? AND client=? AND name=?", (ext, owner, client, name))
+            elif had:
+                self.db.execute(
+                    "UPDATE sessions SET ext_id=COALESCE(?, ext_id), host=?, model=?, cwd=?, "
+                    "note=COALESCE(?, note), state=?, last_seen=?, gone=0, ephemeral=? "
+                    "WHERE owner=? AND client=? AND name=?",
+                    (ext, info.get("host"), info.get("model"), info.get("cwd"), info.get("note"),
+                     info.get("state"), now, brief, owner, client, name))
+            else:
+                self.db.execute(
+                    "INSERT INTO sessions(owner, client, name, ext_id, host, model, cwd, note, state,"
+                    " first_seen, last_seen, gone, ephemeral) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (owner, client, name, ext, info.get("host"), info.get("model"), info.get("cwd"),
+                     info.get("note"), info.get("state"), now, now, 1 if offline else 0, brief))
+            self.db.commit()
+        if not had:
+            self.event(owner, "session-new", label(owner, client, name))
+
+    def _rename(self, owner, client, old, new):
+        self.db.execute("UPDATE messages SET to_name=? WHERE to_owner=? AND to_client=? AND to_name=? "
+                        "AND read_ts IS NULL", (new, owner, client, old))
+        taken = self.db.execute("SELECT 1 FROM sessions WHERE owner=? AND client=? AND name=?",
+                                (owner, client, new)).fetchone()
+        if taken:
+            self.db.execute("DELETE FROM sessions WHERE owner=? AND client=? AND name=?", (owner, client, old))
+        else:
+            self.db.execute("UPDATE sessions SET name=? WHERE owner=? AND client=? AND name=?",
+                            (new, owner, client, old))
+        self.db.commit()
+        self.event(owner, "session-rename", "%s -> %s" % (label(owner, client, old), label(owner, client, new)))
+
+    def heartbeat(self, owner, client, name, state=None, note=None):
+        with self.lock:
+            done = self.db.execute(
+                "UPDATE sessions SET last_seen=?, gone=0, state=COALESCE(?, state), note=COALESCE(?, note) "
+                "WHERE owner=? AND client=? AND name=?",
+                (time.time(), state, note, owner, client, name)).rowcount
+            self.db.commit()
+        if not done:
+            raise Refused(409, "not registered")
+
+    def bye(self, owner, client, name):
+        with self.lock:
+            self.db.execute("UPDATE sessions SET gone=1 WHERE owner=? AND client=? AND name=?",
+                            (owner, client, name))
+            self.db.commit()
+
+    def sessions(self, everything=False):
+        now = time.time()
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM sessions ORDER BY owner, client, name").fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            item["online"] = (not row["gone"]) and now - row["last_seen"] < ONLINE_SECS
+            item["idle_secs"] = int(now - row["last_seen"])
+            item["label"] = label(row["owner"], row["client"], row["name"])
+            item.pop("gone")
+            item["ephemeral"] = bool(row["ephemeral"])
+            if everything or item["online"] or (
+                    not row["ephemeral"] and now - row["last_seen"] < ACTIVE_DAYS * 86400):
+                out.append(item)
+        return out
+
+    def resolve(self, sender_owner, to):
+        """Turn an address into (owner, client, name). name None means 'any session of that owner'."""
+        if not isinstance(to, str) or not to.strip():
+            raise Refused(400, "to is empty")
+        to = to.strip()
+        with self.lock:
+            owners = [r["name"] for r in self.db.execute("SELECT name FROM owners WHERE disabled=0")]
+        if to.startswith("@"):
+            if to[1:] not in owners:
+                raise Refused(404, "no owner %s; owners: %s" % (to[1:], ", ".join(owners)))
+            return to[1:], None, None
+        owner = client = None
+        rest = to
+        if "/" in rest:
+            owner, rest = rest.split("/", 1)
+        if ":" in rest:
+            client, rest = rest.split(":", 1)
+        name = rest.strip()
+        everyone = self.sessions(everything=True)
+        recent = self.sessions()       # what the list shows; searched first
+
+        def pick(pool, exact):
+            found = []
+            for item in pool:
+                same = item["name"] == name if exact else item["name"].lower() == name.lower()
+                if same and (owner is None or item["owner"] == owner) and (client is None or item["client"] == client):
+                    found.append(item)
+            return found
+
+        found = []
+        for pool in (recent, everyone):
+            for exact in (True, False):
+                found = pick(pool, exact)
+                if owner is None and found:
+                    mine = [item for item in found if item["owner"] == sender_owner]
+                    found = mine or found
+                if found:
+                    break
+            if found:
+                break
+        if not found:
+            known = ", ".join(item["label"] for item in recent) or "(none yet)"
+            raise Refused(404, "no session matches %r; known sessions: %s" % (to, known))
+        if len(found) > 1:
+            raise Refused(409, "%r matches several sessions, use the full address: %s"
+                          % (to, ", ".join(item["label"] for item in found)))
+        return found[0]["owner"], found[0]["client"], found[0]["name"]
+
+    # ---- messages -----------------------------------------------------------
+    def send(self, owner, client, name, to, body, reply_to=None):
+        if not isinstance(body, str) or not body.strip():
+            raise Refused(400, "message text is empty")
+        if len(body) > MAX_BODY:
+            raise Refused(413, "message is %d characters, the limit is %d; send a summary and a file path instead"
+                          % (len(body), MAX_BODY))
+        if reply_to is not None:
+            digits = re.sub(r"\D", "", str(reply_to))
+            reply_to = int(digits) if digits else None
+        to_owner, to_client, to_name = self.resolve(owner, to)
+        if (to_owner, to_client, to_name) == (owner, client, name):
+            raise Refused(400, "that address is this session itself")
+        now = time.time()
+        with self.lock:
+            accept = self.db.execute("SELECT accept, disabled FROM owners WHERE name=?", (to_owner,)).fetchone()
+            if accept is None or accept["disabled"]:
+                raise Refused(404, "owner %s is not active" % to_owner)
+            allowed = accept["accept"].strip()
+            if to_owner != owner and allowed != "all":
+                if allowed == "owner" or owner not in [x.strip() for x in allowed.split(",")]:
+                    self.event(owner, "send-denied", label(to_owner, to_client, to_name))
+                    raise Refused(403, "%s does not accept messages from %s" % (to_owner, owner))
+            recent = self.db.execute(
+                "SELECT COUNT(*) FROM messages WHERE from_owner=? AND from_client=? AND from_name=? AND ts>?",
+                (owner, client, name, now - RATE_WINDOW)).fetchone()[0]
+            if recent >= RATE_N:
+                self.event(owner, "rate-limited", label(owner, client, name))
+                raise Refused(429, "this session sent %d messages in the last %d minutes; stop and wait for your user"
+                              % (recent, RATE_WINDOW // 60))
+            cur = self.db.execute(
+                "INSERT INTO messages(ts, from_owner, from_client, from_name, to_owner, to_client, to_name, body, reply_to)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (now, owner, client, name, to_owner, to_client, to_name, body, reply_to))
+            self.db.commit()
+            mid = cur.lastrowid
+            self.arrived.notify_all()
+        online = False
+        for item in self.sessions():
+            if item["owner"] == to_owner and item["online"] and (
+                    to_name is None or (item["client"], item["name"]) == (to_client, to_name)):
+                online = True
+        return {"id": mid, "to": label(to_owner, to_client, to_name), "online": online}
+
+    def _unread_where(self, own_only):
+        # mail for this session, or mail for "any session of this owner" that this session did not send
+        clause = ("to_owner=? AND read_ts IS NULL AND ((to_client=? AND to_name=?) OR "
+                  "(to_name IS NULL AND NOT (from_owner=? AND from_client=? AND from_name=?)))")
+        if own_only:
+            clause += " AND from_owner=to_owner"
+        return clause
+
+    def unread(self, owner, client, name):
+        key = (owner, client, name, owner, client, name)
+        with self.lock:
+            total = self.db.execute("SELECT COUNT(*) FROM messages WHERE " + self._unread_where(False),
+                                    key).fetchone()[0]
+            own = self.db.execute("SELECT COUNT(*) FROM messages WHERE " + self._unread_where(True),
+                                  key).fetchone()[0]
+        return {"unread": total, "unread_own": own}
+
+    def wait(self, owner, client, name, own_only=False, timeout=25):
+        """Block until this session has unread mail or the timeout passes (long polling)."""
+        timeout = max(0.0, min(float(timeout or 25), 25.0))
+        deadline = time.time() + timeout
+        want = "unread_own" if own_only else "unread"
+        with self.arrived:
+            while True:
+                counts = self.unread(owner, client, name)
+                left = deadline - time.time()
+                if counts[want] > 0 or left <= 0:
+                    return counts
+                self.arrived.wait(left)
+
+    def inbox(self, owner, client, name, peek=False, own_only=False, limit=20):
+        limit = max(1, min(int(limit or 20), 100))
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM messages WHERE " + self._unread_where(own_only) + " ORDER BY id LIMIT ?",
+                (owner, client, name, owner, client, name, limit)).fetchall()
+            if rows and not peek:
+                self.db.executemany("UPDATE messages SET read_ts=?, read_by=? WHERE id=?",
+                                    [(time.time(), label(owner, client, name), r["id"]) for r in rows])
+                self.db.commit()
+        return [self._message(r) for r in rows]
+
+    def history(self, owner, client, name, other=None, limit=20):
+        limit = max(1, min(int(limit or 20), 200))
+        sql = ("SELECT * FROM messages WHERE ((from_owner=? AND from_client=? AND from_name=?) OR "
+               "(to_owner=? AND ((to_client=? AND to_name=?) OR to_name IS NULL)))")
+        args = [owner, client, name, owner, client, name]
+        if other:
+            like = "%" + str(other).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            sql += (" AND ((from_owner || '/' || from_client || ':' || from_name) LIKE ? ESCAPE '\\' OR "
+                    "(to_owner || '/' || COALESCE(to_client, '') || ':' || COALESCE(to_name, '')) LIKE ? ESCAPE '\\')")
+            args += [like, like]
+        with self.lock:
+            rows = self.db.execute(sql + " ORDER BY id DESC LIMIT ?", args + [limit]).fetchall()
+        return [self._message(r) for r in reversed(rows)]
+
+    @staticmethod
+    def _message(row):
+        return {"id": row["id"], "ts": row["ts"],
+                "from": label(row["from_owner"], row["from_client"], row["from_name"]),
+                "from_owner": row["from_owner"],
+                "to": label(row["to_owner"], row["to_client"], row["to_name"]),
+                "body": row["body"], "reply_to": row["reply_to"],
+                "read": row["read_ts"] is not None}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "agent-mesh/" + VERSION
+    protocol_version = "HTTP/1.1"
+    timeout = 60
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def reply(self, status, payload):
+        data = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/health":
+            self.reply(200, {"ok": True, "service": "agent-mesh", "version": VERSION, "time": time.time()})
+        else:
+            self.reply(404, {"error": "not found"})
+
+    def do_POST(self):
+        store = self.server.store
+        try:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                raise Refused(400, "bad Content-Length")
+            if length < 0 or length > 65536:
+                raise Refused(413, "request must be 0 to 65536 bytes")
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                req = json.loads(raw.decode("utf-8") or "{}")
+            except ValueError:
+                raise Refused(400, "body is not JSON")
+            if not isinstance(req, dict):
+                raise Refused(400, "body must be a JSON object")
+            if self.path == "/v1/join":
+                self.reply(200, store.join(req.get("code"), req.get("label")))
+                return
+            auth = self.headers.get("Authorization") or ""
+            who = store.owner_for(auth[7:].strip()) if auth.startswith("Bearer ") else None
+            if who is None:
+                store.event(None, "auth-fail", self.path)
+                raise Refused(401, "unknown token")
+            if who["disabled"]:
+                raise Refused(403, "this owner is disabled")
+            self.reply(200, self.route(store, who, req))
+        except Refused as err:
+            self.reply(err.status, {"error": err.message})
+        except Exception as err:  # keep the hub alive; report the failure to the caller
+            sys.stderr.write("%s %s: %r\n" % (time.strftime("%F %T"), self.path, err))
+            self.reply(500, {"error": "hub error: %s" % err})
+
+    def route(self, store, who, req):
+        owner = who["name"]
+        path = self.path
+        if path == "/v1/whoami":
+            return {"owner": owner, "accept": who["accept"], "version": VERSION}
+        if path == "/v1/sessions":
+            found = store.sessions(everything=bool(req.get("all")))
+            for item in found:
+                if item["owner"] != owner:
+                    item["ext_id"] = None
+            return {"sessions": found, "now": time.time()}
+        if path == "/v1/invite":
+            return store.invite(owner, req.get("minutes"))
+        if path == "/v1/policy":
+            accept = str(req.get("accept") or "").strip()
+            if not accept:
+                raise Refused(400, "accept is 'all', 'owner', or a comma-separated list of owners")
+            store.set_owner(owner, accept=accept)
+            return {"owner": owner, "accept": accept}
+        client = clean_client(req.get("client"))
+        name = clean_name(req.get("as"), "as")
+        if path == "/v1/register":
+            info = {k: (str(req[k])[:300] if req.get(k) is not None else None)
+                    for k in ("host", "model", "cwd", "note", "state", "ext_id")}
+            info["offline"] = bool(req.get("offline"))
+            info["ephemeral"] = bool(req.get("ephemeral"))
+            store.register(owner, client, name, info)
+            out = store.unread(owner, client, name)
+            out.update(owner=owner, label=label(owner, client, name))
+            return out
+        if path == "/v1/heartbeat":
+            state = str(req["state"])[:40] if req.get("state") is not None else None
+            note = str(req["note"])[:300] if req.get("note") is not None else None
+            store.heartbeat(owner, client, name, state, note)
+            return store.unread(owner, client, name)
+        if path == "/v1/wait":
+            try:
+                store.heartbeat(owner, client, name)
+            except Refused:
+                store.register(owner, client, name, {"ephemeral": True})
+            counts = store.wait(owner, client, name, bool(req.get("own_only")), req.get("timeout"))
+            store.heartbeat(owner, client, name)
+            return counts
+        if path == "/v1/bye":
+            store.bye(owner, client, name)
+            return {"ok": True}
+        if path == "/v1/send":
+            return store.send(owner, client, name, req.get("to"), req.get("body"), req.get("reply_to"))
+        if path == "/v1/inbox":
+            messages = store.inbox(owner, client, name, bool(req.get("peek")),
+                                   bool(req.get("own_only")), req.get("limit"))
+            out = store.unread(owner, client, name)
+            out["messages"] = messages
+            return out
+        if path == "/v1/history":
+            return {"messages": store.history(owner, client, name, req.get("with"), req.get("limit"))}
+        raise Refused(404, "no such endpoint")
+
+
+def stamp(ts):
+    return time.strftime("%m-%d %H:%M", time.localtime(ts))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="agent-mesh hub")
+    ap.add_argument("--db", default=os.environ.get("MESH_DB", DEFAULT_DB))
+    sub = ap.add_subparsers(dest="cmd")
+    serve = sub.add_parser("serve")
+    serve.add_argument("--bind", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=DEFAULT_PORT)
+    owner = sub.add_parser("owner")
+    owner.add_argument("action", choices=["add", "list", "disable", "enable", "rotate", "accept"])
+    owner.add_argument("name", nargs="?")
+    owner.add_argument("value", nargs="?")
+    invite = sub.add_parser("invite", help="print a one-time code that lets a new machine or person join")
+    invite.add_argument("name")
+    invite.add_argument("--create", action="store_true", help="make the owner if it does not exist")
+    invite.add_argument("--minutes", type=int, default=INVITE_MINUTES)
+    machines = sub.add_parser("machines", help="machines that joined an owner by invite code")
+    machines.add_argument("name")
+    machines.add_argument("--revoke", metavar="LABEL", help="withdraw the token(s) of the machine with this label")
+    sub.add_parser("sessions")
+    forget = sub.add_parser("forget", help="remove a session from the list (its messages stay in the log)")
+    forget.add_argument("labels", nargs="+", help="owner/client:name")
+    log = sub.add_parser("log")
+    log.add_argument("-n", type=int, default=50)
+    args = ap.parse_args()
+    if not args.cmd:
+        ap.print_help()
+        return 2
+    store = Store(args.db)
+    try:
+        if args.cmd == "serve":
+            httpd = ThreadingHTTPServer((args.bind, args.port), Handler)
+            httpd.daemon_threads = True
+            httpd.store = store
+            sys.stderr.write("%s agent-mesh hub %s on %s:%d, db %s\n"
+                             % (time.strftime("%F %T"), VERSION, args.bind, args.port, args.db))
+            sys.stderr.flush()
+            httpd.serve_forever()
+        elif args.cmd == "owner":
+            if args.action == "list":
+                for row in store.db.execute("SELECT * FROM owners ORDER BY name"):
+                    joined = store.db.execute("SELECT COUNT(*) FROM tokens WHERE owner=?", (row["name"],)).fetchone()[0]
+                    print("%-16s accept=%-12s %s created %s, %d machine(s) joined by invite" % (
+                        row["name"], row["accept"], "DISABLED" if row["disabled"] else "active  ",
+                        stamp(row["created"]), joined))
+                return 0
+            if not args.name:
+                print("owner name needed", file=sys.stderr)
+                return 2
+            if args.action == "add":
+                print(store.add_owner(args.name))
+            elif args.action == "rotate":
+                print(store.rotate_owner(args.name))
+            elif args.action in ("disable", "enable"):
+                store.set_owner(args.name, disabled=1 if args.action == "disable" else 0)
+            elif args.action == "accept":
+                if not args.value:
+                    print("policy needed: all | owner | name1,name2", file=sys.stderr)
+                    return 2
+                store.set_owner(args.name, accept=args.value)
+        elif args.cmd == "invite":
+            made = store.invite(args.name, args.minutes, args.create)
+            print("%s   (owner %s, valid %d minutes, one use)" % (made["code"], made["owner"], made["minutes"]))
+        elif args.cmd == "machines":
+            if args.revoke:
+                done = store.db.execute("DELETE FROM tokens WHERE owner=? AND label=?", (args.name, args.revoke)).rowcount
+                store.db.commit()
+                store.event(args.name, "revoke", args.revoke)
+                print("revoked %d token(s) of %s" % (done, args.revoke))
+            for row in store.db.execute("SELECT label, created FROM tokens WHERE owner=? ORDER BY created", (args.name,)):
+                print("%-30s joined %s" % (row["label"], stamp(row["created"])))
+        elif args.cmd == "sessions":
+            for item in store.sessions(everything=True):
+                print("%-7s %-34s %-18s %-6s last %s  %s" % (
+                    "online" if item["online"] else "offline", item["label"], item["host"] or "",
+                    item["state"] or "", stamp(item["last_seen"]), item["note"] or ""))
+        elif args.cmd == "forget":
+            for text in args.labels:
+                owner_part, rest = text.split("/", 1)
+                client_part, name_part = rest.split(":", 1)
+                done = store.db.execute("DELETE FROM sessions WHERE owner=? AND client=? AND name=?",
+                                        (owner_part, client_part, name_part)).rowcount
+                store.db.commit()
+                print("%s %s" % ("removed" if done else "no such session", text))
+        elif args.cmd == "log":
+            rows = store.db.execute("SELECT * FROM messages ORDER BY id DESC LIMIT ?", (args.n,)).fetchall()
+            for row in reversed(rows):
+                item = store._message(row)
+                print("#%d %s  %s -> %s  %s  %s" % (
+                    item["id"], stamp(item["ts"]), item["from"], item["to"],
+                    "read by " + row["read_by"] if row["read_by"] else "UNREAD",
+                    item["body"].replace("\n", " ")[:80]))
+    except Refused as err:
+        print(err.message, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

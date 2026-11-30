@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+node_modules/
+*.db
+*.db-shm
+*.db-wal
+config.json

@@ -1,0 +1,7 @@
+# The agent-mesh bundle patch: one plugin that puts every session of this
+# harness on the mesh. The hub address and token come from
+# ~/.config/agent-mesh/config.json (the same file the `mesh` command uses),
+# so nothing secret is written here.
+- insert:
+    - id: mesh
+      name: 'agent-mesh-dsh'
