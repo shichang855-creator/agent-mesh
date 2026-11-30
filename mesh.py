@@ -13,9 +13,10 @@ Python >= 3.8, standard library only.
     mesh.py whoami | scan | doctor
     mesh.py hook KIND                called by Claude Code / agy hooks
     mesh.py install [--hub] [--claude] [--agy]   |   mesh.py uninstall
-    mesh.py tunnel HOST              keep the hub reachable from another machine (ssh alias)
-    mesh.py invite                   one-time code that lets another machine of yours join
-    mesh.py join CODE                join a hub with an invite code (writes the config file)
+    mesh.py invite [--for NAME]      one-time code for another machine of yours, or (hub admin) for another person
+    mesh.py join CODE [--ssh HOST]   join a hub with an invite code (writes the config file)
+    mesh.py connect HOST             reach a hub that lives on another machine, through ssh
+    mesh.py tunnel HOST              on the hub's machine: make the hub appear on another machine
 
 Addresses are owner/client:name, e.g. alice/agy:paper1. A bare name works when it
 is unambiguous; @owner reaches any session of that owner.
@@ -23,6 +24,7 @@ is unambiguous; @owner reaches any session of that owner.
 import argparse
 import getpass
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -37,6 +39,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 VERSION = "0.1.0"
 HOME = Path.home()
@@ -44,7 +47,8 @@ CONFIG = Path(os.environ.get("MESH_CONFIG") or HOME / ".config/agent-mesh/config
 STATE = Path(os.environ.get("MESH_STATE") or HOME / ".cache/agent-mesh")
 SHARE = HOME / ".local/share/agent-mesh"
 AGY_DIR = HOME / ".gemini/antigravity-cli"
-BEAT = 25           # seconds between presence updates from the MCP server
+BEAT = 25           # seconds: the longest the MCP server goes without telling the hub it is alive
+FRESH = 75          # seconds a "nothing new" note from the MCP server is trusted by the hooks
 PORT = 18765
 UNIT = "agent-mesh-hub.service"
 
@@ -79,7 +83,7 @@ def config():
     try:
         cfg = json.loads(CONFIG.read_text())
     except OSError:
-        raise MeshError("没有找到配置 %s，先运行 mesh.py install --hub" % CONFIG)
+        raise MeshError("没有找到配置 %s。加入一个已有的节点：mesh join 邀请码；自己搭一个：mesh install --hub" % CONFIG)
     except ValueError:
         raise MeshError("配置 %s 不是合法的 JSON" % CONFIG)
     cfg.setdefault("hub", "http://127.0.0.1:%d" % PORT)
@@ -87,25 +91,102 @@ def config():
     return cfg
 
 
-_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # never through a proxy
+def port_open(host, port, timeout=1.5):
+    try:
+        socket.create_connection((host, port), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
+def forward_command(hub, ssh_host):
+    """The ssh call that makes a hub living on ssh_host appear at the local address in `hub`."""
+    return ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=20",
+            "-L", "127.0.0.1:%d:127.0.0.1:%d" % (urlsplit(hub).port or 80, PORT), ssh_host]
+
+
+def ensure_forward(hub, ssh_host, wait=30):
+    """Bring a hub on another machine within reach: one `ssh -N -L` per machine, started by
+    whichever client first finds the local port closed, left running for the others."""
+    url = urlsplit(hub)
+    port = url.port or 80
+    if port_open(url.hostname, port):
+        return True
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(str(STATE / "forward.lock"), "w") as lock:
+        try:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)      # one starter at a time; the rest find the port open
+        except ImportError:
+            pass
+        if port_open(url.hostname, port):
+            return True
+        detach = {"creationflags": 0x00000008 | 0x00000200} if os.name == "nt" else {"start_new_session": True}
+        try:
+            proc = subprocess.Popen(forward_command(hub, ssh_host), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **detach)
+        except OSError:
+            return False
+        deadline = time.time() + wait
+        while time.time() < deadline and proc.poll() is None:
+            if port_open(url.hostname, port):
+                return True
+            time.sleep(0.5)
+        return port_open(url.hostname, port)
+
+
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # for the agent's own local API; never through a proxy
+_kept = threading.local()       # one kept-alive connection per thread and hub
+
+
+def post(hub, token, path, payload=None, timeout=8, ssh_host=None):
+    """One JSON call to a hub. The connection is kept open between calls of the same thread,
+    which halves the cost of a call when the hub is far away. Proxies are never used."""
+    hub = hub.rstrip("/")
+    url = urlsplit(hub)
+    body = json.dumps(payload or {}).encode()
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    kept = _kept.__dict__.setdefault("conns", {})
+    forwarded = False
+    for _ in range(3):
+        conn = kept.get(hub)
+        fresh = conn is None
+        if fresh:
+            make = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+            conn = kept[hub] = make(url.hostname, url.port, timeout=timeout)
+        elif conn.sock is not None:
+            conn.sock.settimeout(timeout)
+        try:
+            conn.request("POST", path, body, headers)
+            resp = conn.getresponse()
+            data = resp.read()
+        except (OSError, http.client.HTTPException) as err:
+            conn.close()
+            kept.pop(hub, None)
+            if not fresh:
+                continue            # the hub had closed the kept connection: once more on a new one
+            if ssh_host and not forwarded:
+                forwarded = True
+                if ensure_forward(hub, ssh_host):
+                    continue
+                raise MeshError("连不上 mesh 节点：通过 ssh %s 的转发没有建起来。先确认 ssh %s 能免密码登录。" % (ssh_host, ssh_host))
+            raise MeshError("连不上 mesh 节点 %s（%s）" % (hub, err))
+        try:
+            got = json.loads(data.decode("utf-8") or "{}")
+        except ValueError:
+            got = {}
+        if resp.status != 200:
+            raise MeshError(got.get("error") or "节点返回 HTTP %d" % resp.status)
+        return got
+    raise MeshError("连不上 mesh 节点 %s" % hub)
 
 
 def call(path, payload=None, timeout=8):
     cfg = config()
-    req = urllib.request.Request(
-        cfg["hub"].rstrip("/") + path, data=json.dumps(payload or {}).encode(),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + cfg.get("token", "")})
-    try:
-        with _opener.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as err:
-        try:
-            message = json.loads(err.read().decode("utf-8")).get("error")
-        except Exception:
-            message = None
-        raise MeshError(message or "节点返回 HTTP %d" % err.code)
-    except (urllib.error.URLError, OSError, ValueError) as err:
-        raise MeshError("连不上 mesh 节点 %s（%s）" % (cfg["hub"], getattr(err, "reason", err)))
+    return post(cfg["hub"], cfg.get("token", ""), path, payload, timeout, cfg.get("ssh"))
 
 
 def scoped(me, path, timeout=8, **extra):
@@ -113,6 +194,34 @@ def scoped(me, path, timeout=8, **extra):
     payload = {"client": me["client"], "as": me["name"]}
     payload.update(extra)
     return call(path, payload, timeout)
+
+
+def marker(me):
+    key = hashlib.sha1(("%s:%s" % (me["client"], me["name"])).encode()).hexdigest()[:16]
+    return STATE / ("unread-%s.json" % key)
+
+
+def note_unread(me, counts):
+    """Leave a note of how much mail waits for this session. Only the MCP server writes it, and
+    keeps it current with a long poll, so that a hook can tell "nothing new" without a round
+    trip to the hub. A note older than FRESH seconds means the MCP server is gone: hooks then
+    ask the hub themselves."""
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        path = marker(me)
+        tmp = path.with_name(path.name + ".%d" % os.getpid())
+        tmp.write_text(json.dumps({"unread": int(counts.get("unread") or 0), "ts": time.time()}))
+        os.replace(str(tmp), str(path))
+    except OSError:
+        pass
+
+
+def nothing_new(me):
+    try:
+        note = json.loads(marker(me).read_text())
+    except (OSError, ValueError):
+        return False
+    return time.time() - note.get("ts", 0) < FRESH and not note.get("unread")
 
 
 def register(me, **extra):
@@ -460,20 +569,28 @@ def run_tool(name, args):
 
 
 def presence_loop():
-    """Keep this session shown as online for as long as the MCP server lives."""
-    last = None
+    """Keep this session shown as online for as long as the MCP server lives, and keep the
+    local note of waiting mail current. One long poll per round: it returns at once when mail
+    arrives, so the note is fresh within a second without the hooks ever asking the hub."""
+    last = seen = None
     while True:
         try:
             me = identify()
-            if me["known"]:
-                register(me)
-                key = (me["client"], me["name"], me["ext_id"])
-                if last and last[:2] != key[:2] and last[2] != key[2]:
-                    call("/v1/bye", {"client": last[0], "as": last[1]})   # this window moved to another conversation
-                last = key
+            if not me["known"]:
+                time.sleep(BEAT)
+                continue
+            note_unread(me, register(me))
+            key = (me["client"], me["name"], me["ext_id"])
+            if last and last[:2] != key[:2] and last[2] != key[2]:
+                call("/v1/bye", {"client": last[0], "as": last[1]})   # this window moved to another conversation
+            last = key
+            counts = scoped(me, "/v1/wait", timeout=40)
+            note_unread(me, counts)
+            if counts.get("unread") and counts == seen:
+                time.sleep(BEAT)        # mail nobody has taken yet: do not spin on it
+            seen = counts
         except Exception:
-            pass
-        time.sleep(BEAT)
+            time.sleep(BEAT)
 
 
 def cmd_mcp(args):
@@ -551,7 +668,7 @@ def read_hint():
 def pending(client, hint, own_only=False):
     """Register this session and take its new messages. Returns (messages, owner)."""
     me = identify(client, hint)
-    if not me["known"]:
+    if not me["known"] or nothing_new(me):
         return [], None
     register(me, timeout=4)
     got = scoped(me, "/v1/inbox", timeout=4, own_only=own_only)
@@ -936,7 +1053,9 @@ def cmd_install(args):
         run(["systemctl", "--user", "daemon-reload"])
         print(run(["systemctl", "--user", "enable", "--now", UNIT]).stdout.strip() or "节点服务已启用")
         run(["systemctl", "--user", "restart", UNIT])
-        linger = run(["sudo", "-n", "loginctl", "enable-linger", getpass.getuser()])
+        linger = run(["loginctl", "enable-linger"])
+        if linger.returncode != 0:
+            linger = run(["sudo", "-n", "loginctl", "enable-linger", getpass.getuser()])
         print("开机自启（linger）：%s" % ("已打开" if linger.returncode == 0 else "没能打开，登录后才会启动"))
         if not CONFIG.is_file():
             made = run(["/usr/bin/python3", str(hub), "--db", str(SHARE / "mesh.db"), "owner", "add", args.owner])
@@ -1002,11 +1121,17 @@ def cmd_tunnel(args):
 
 
 def cmd_invite(args):
-    """A one-time code for adding another machine under the same owner."""
-    got = call("/v1/invite", {"minutes": args.minutes})
+    """A one-time code: for another machine of the same owner, or, from the hub's admin, for another person."""
+    payload = {"minutes": args.minutes}
+    if args.owner:
+        payload["owner"] = args.owner
+    got = call("/v1/invite", payload)
+    cfg = config()
+    how = " --ssh %s" % cfg["ssh"] if cfg.get("ssh") else ""
     print("邀请码：%s" % got["code"])
-    print("所有者 %s，%d 分钟内有效，只能用一次。在另一台机器上运行 mesh join %s，" % (got["owner"], got["minutes"], got["code"]))
-    print("或者告诉那边的 agent：用邀请码 %s 加入 mesh。" % got["code"])
+    print("给 %s 用，%d 分钟内有效，只能用一次。" % (got["owner"], got["minutes"]))
+    print("对方运行：mesh join %s%s" % (got["code"], how))
+    print("或者告诉对方的 agent：用邀请码 %s 加入 mesh%s。" % (got["code"], "，节点在 ssh 主机 %s 上" % cfg["ssh"] if cfg.get("ssh") else ""))
     return 0
 
 
@@ -1015,21 +1140,58 @@ def cmd_join(args):
     if CONFIG.is_file() and not args.force:
         raise MeshError("%s 已经存在，这台机器已经加入过；要重新加入加 --force" % CONFIG)
     hub = (args.hub or "http://127.0.0.1:%d" % PORT).rstrip("/")
-    req = urllib.request.Request(hub + "/v1/join", headers={"Content-Type": "application/json"},
-                                 data=json.dumps({"code": args.code, "label": socket.gethostname()}).encode())
-    try:
-        with _opener.open(req, timeout=10) as resp:
-            got = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as err:
-        try:
-            message = json.loads(err.read().decode("utf-8")).get("error")
-        except Exception:
-            message = None
-        raise MeshError(message or "节点返回 HTTP %d" % err.code)
-    except (urllib.error.URLError, OSError, ValueError) as err:
-        raise MeshError("连不上 mesh 节点 %s（%s）。节点要先能从这台机器的这个地址访问到。" % (hub, getattr(err, "reason", err)))
-    write_json(CONFIG, {"hub": hub, "owner": got["owner"], "token": got["token"], "wake_from": "owner"}, 0o600)
+    got = post(hub, "", "/v1/join", {"code": args.code, "label": socket.gethostname()}, 10, args.ssh)
+    made = {"hub": hub, "owner": got["owner"], "token": got["token"], "wake_from": "owner"}
+    if args.ssh:
+        made["ssh"] = args.ssh
+    write_json(CONFIG, made, 0o600)
     print("已加入，所有者 %s。配置写在 %s（权限 600）。" % (got["owner"], CONFIG))
+    return 0
+
+
+def cmd_connect(args):
+    """Reach a hub that lives on another machine: remember the ssh host in the config, and where
+    systemd user services exist keep the forward up as one (otherwise clients start it on demand)."""
+    if not re.match(r"^[A-Za-z0-9_.@-]+$", args.host):
+        raise MeshError("主机写成 ssh 别名或 用户@地址")
+    hub = "http://127.0.0.1:%d" % PORT
+    if CONFIG.is_file():
+        cfg = json.loads(CONFIG.read_text())
+        hub = cfg.get("hub", hub)
+        if args.remove:
+            cfg.pop("ssh", None)
+        else:
+            cfg["ssh"] = args.host
+        write_json(CONFIG, cfg, 0o600)
+    unit = HOME / ".config/systemd/user/agent-mesh-forward.service"
+    managed = run(["systemctl", "--user", "show-environment"]).returncode == 0 if shutil.which("systemctl") else False
+    if args.remove:
+        if managed:
+            run(["systemctl", "--user", "disable", "--now", unit.name])
+        if unit.is_file():
+            unit.unlink()
+        print("已取消经 ssh 连接节点。")
+        return 0
+    if managed:
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.write_text(
+            "[Unit]\nDescription=agent-mesh: reach the hub on %s through ssh\n\n"
+            "[Service]\nExecStart=/usr/bin/%s\nRestart=always\nRestartSec=10\n\n"
+            "[Install]\nWantedBy=default.target\n" % (args.host, " ".join(forward_command(hub, args.host))))
+        run(["systemctl", "--user", "daemon-reload"])
+        run(["systemctl", "--user", "enable", unit.name])
+        run(["systemctl", "--user", "restart", unit.name])
+        if run(["loginctl", "enable-linger"]).returncode != 0:
+            run(["sudo", "-n", "loginctl", "enable-linger", getpass.getuser()])
+    url = urlsplit(hub)
+    deadline = time.time() + 30
+    while time.time() < deadline and not port_open(url.hostname, url.port or 80):
+        if not managed:
+            ensure_forward(hub, args.host)
+        time.sleep(1)
+    if not port_open(url.hostname, url.port or 80):
+        raise MeshError("到 %s 的转发没有建起来。先确认 ssh %s 能免密码登录。" % (args.host, args.host))
+    print("节点经 ssh %s 可达（%s）。" % (args.host, "常驻服务 " + unit.name if managed else "由客户端按需拉起"))
     return 0
 
 
@@ -1102,12 +1264,18 @@ def main():
     sub.add_parser("uninstall").set_defaults(fn=cmd_uninstall)
     p = sub.add_parser("invite")
     p.add_argument("--minutes", type=int, default=15)
+    p.add_argument("--for", dest="owner", help="(hub admin) name of another person to invite")
     p.set_defaults(fn=cmd_invite)
     p = sub.add_parser("join")
     p.add_argument("code")
     p.add_argument("--hub", help="hub address, default http://127.0.0.1:%d" % PORT)
+    p.add_argument("--ssh", help="the hub lives on this ssh host; reach it through an ssh forward")
     p.add_argument("--force", action="store_true")
     p.set_defaults(fn=cmd_join)
+    p = sub.add_parser("connect")
+    p.add_argument("host")
+    p.add_argument("--remove", action="store_true")
+    p.set_defaults(fn=cmd_connect)
     p = sub.add_parser("tunnel")
     p.add_argument("host")
     p.add_argument("--remove", action="store_true")

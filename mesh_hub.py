@@ -50,7 +50,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS owners(
   name TEXT PRIMARY KEY, token_sha TEXT UNIQUE NOT NULL,
   accept TEXT NOT NULL DEFAULT 'all', disabled INTEGER NOT NULL DEFAULT 0,
-  created REAL NOT NULL);
+  created REAL NOT NULL, admin INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sessions(
   owner TEXT NOT NULL, client TEXT NOT NULL, name TEXT NOT NULL, ext_id TEXT,
   host TEXT, model TEXT, cwd TEXT, note TEXT, state TEXT,
@@ -122,6 +122,10 @@ class Store:
             have = [row[1] for row in self.db.execute("PRAGMA table_info(sessions)")]
             if "ephemeral" not in have:      # database created before this column existed
                 self.db.execute("ALTER TABLE sessions ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0")
+            have = [row[1] for row in self.db.execute("PRAGMA table_info(owners)")]
+            if "admin" not in have:          # the first owner of a hub administers it
+                self.db.execute("ALTER TABLE owners ADD COLUMN admin INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("UPDATE owners SET admin=1 WHERE name=(SELECT name FROM owners ORDER BY created LIMIT 1)")
             self.db.commit()
         try:
             os.chmod(path, 0o600)
@@ -132,10 +136,10 @@ class Store:
     def owner_for(self, token):
         with self.lock:
             row = self.db.execute(
-                "SELECT name, disabled, accept FROM owners WHERE token_sha=?", (sha(token),)).fetchone()
+                "SELECT name, disabled, accept, admin FROM owners WHERE token_sha=?", (sha(token),)).fetchone()
             if row is None:      # a token a machine got by joining with an invite code
                 row = self.db.execute(
-                    "SELECT o.name, o.disabled, o.accept FROM tokens t JOIN owners o ON o.name=t.owner "
+                    "SELECT o.name, o.disabled, o.accept, o.admin FROM tokens t JOIN owners o ON o.name=t.owner "
                     "WHERE t.token_sha=?", (sha(token),)).fetchone()
         if row is None:
             return None
@@ -153,8 +157,9 @@ class Store:
         with self.lock:
             if self.db.execute("SELECT 1 FROM owners WHERE name=?", (name,)).fetchone():
                 raise Refused(409, "owner %s already exists (use rotate for a new token)" % name)
-            self.db.execute("INSERT INTO owners(name, token_sha, created) VALUES(?,?,?)",
-                            (name, sha(token), time.time()))
+            first = self.db.execute("SELECT COUNT(*) FROM owners").fetchone()[0] == 0
+            self.db.execute("INSERT INTO owners(name, token_sha, created, admin) VALUES(?,?,?,?)",
+                            (name, sha(token), time.time(), 1 if first else 0))
             self.db.commit()
         self.event(name, "owner-add")
         return token
@@ -470,6 +475,19 @@ class Store:
                 self.db.commit()
         return [self._message(r) for r in rows]
 
+    def ack(self, owner, client, name, ids):
+        """Mark as read the messages a client looked at with peek and has now handed over."""
+        ids = [int(i) for i in (ids or []) if str(i).isdigit()][:200]
+        if not ids:
+            return 0
+        marks = ",".join("?" * len(ids))
+        with self.lock:
+            done = self.db.execute(
+                "UPDATE messages SET read_ts=?, read_by=? WHERE id IN (%s) AND %s" % (marks, self._unread_where(False)),
+                [time.time(), label(owner, client, name)] + ids + [owner, client, name, owner, client, name]).rowcount
+            self.db.commit()
+        return done
+
     def history(self, owner, client, name, other=None, limit=20):
         limit = max(1, min(int(limit or 20), 200))
         sql = ("SELECT * FROM messages WHERE ((from_owner=? AND from_client=? AND from_name=?) OR "
@@ -553,7 +571,7 @@ class Handler(BaseHTTPRequestHandler):
         owner = who["name"]
         path = self.path
         if path == "/v1/whoami":
-            return {"owner": owner, "accept": who["accept"], "version": VERSION}
+            return {"owner": owner, "accept": who["accept"], "admin": bool(who["admin"]), "version": VERSION}
         if path == "/v1/sessions":
             me = None
             if req.get("as"):
@@ -564,6 +582,11 @@ class Handler(BaseHTTPRequestHandler):
                     item["ext_id"] = None
             return {"sessions": found, "now": time.time()}
         if path == "/v1/invite":
+            other = str(req.get("owner") or "").strip()
+            if other and other != owner:        # a code for another person: the hub's admin only
+                if not who["admin"]:
+                    raise Refused(403, "only the hub's admin can invite another person")
+                return store.invite(other, req.get("minutes"), create=True)
             return store.invite(owner, req.get("minutes"))
         if path == "/v1/policy":
             accept = str(req.get("accept") or "").strip()
@@ -605,6 +628,11 @@ class Handler(BaseHTTPRequestHandler):
                                    bool(req.get("own_only")), req.get("limit"))
             out = store.unread(owner, client, name)
             out["messages"] = messages
+            return out
+        if path == "/v1/ack":
+            done = store.ack(owner, client, name, req.get("ids"))
+            out = store.unread(owner, client, name)
+            out["acked"] = done
             return out
         if path == "/v1/history":
             return {"messages": store.history(owner, client, name, req.get("with"), req.get("limit"))}
@@ -656,9 +684,9 @@ def main():
             if args.action == "list":
                 for row in store.db.execute("SELECT * FROM owners ORDER BY name"):
                     joined = store.db.execute("SELECT COUNT(*) FROM tokens WHERE owner=?", (row["name"],)).fetchone()[0]
-                    print("%-16s accept=%-12s %s created %s, %d machine(s) joined by invite" % (
+                    print("%-16s accept=%-12s %s created %s, %d machine(s) joined by invite%s" % (
                         row["name"], row["accept"], "DISABLED" if row["disabled"] else "active  ",
-                        stamp(row["created"]), joined))
+                        stamp(row["created"]), joined, "  [admin]" if row["admin"] else ""))
                 return 0
             if not args.name:
                 print("owner name needed", file=sys.stderr)

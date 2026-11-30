@@ -234,6 +234,54 @@ try:
     check("agy hook answers a bare /mesh and stops before the model",
           stop["terminationBehavior"] == "terminate" and "bob/agy:blood-sugar" in stop["injectSteps"][0]["errorMessage"]["userMessage"], out)
 
+    import hashlib
+    def leave_note(who, unread, age=0):
+        (tmp / "state").mkdir(exist_ok=True)
+        key = hashlib.sha1(who.encode()).hexdigest()[:16]
+        (tmp / "state" / ("unread-%s.json" % key)).write_text(json.dumps({"unread": unread, "ts": time.time() - age}))
+    mesh("claude:noted:n1", "whoami", owner="bob")
+    mesh("claude:ms4:c2", "send", "claude:noted", "有便条时的测试", owner="bob")
+    leave_note("claude:noted", 0)
+    code, out, err = mesh("claude:noted:n1", "hook", "claude-prompt", stdin=json.dumps({"prompt": "hi"}), owner="bob")
+    check("a fresh 'nothing new' note from the MCP server spares the hook its round trip", out == "", out)
+    leave_note("claude:noted", 0, age=300)
+    code, out, err = mesh("claude:noted:n1", "hook", "claude-prompt", stdin=json.dumps({"prompt": "hi"}), owner="bob")
+    check("a stale note is not trusted: the hook asks the hub", "有便条时的测试" in out, out)
+    mesh("claude:ms4:c2", "send", "claude:noted", "第二条", owner="bob")
+    leave_note("claude:noted", 1)
+    code, out, err = mesh("claude:noted:n1", "hook", "claude-prompt", stdin=json.dumps({"prompt": "hi"}), owner="bob")
+    check("a note that says mail is waiting makes the hook fetch it", "第二条" in out, out)
+
+    code, out, err = mesh("cli:bob-laptop", "invite", "--for", "dave", owner="bob")
+    check("someone who is not the hub's admin cannot invite another person", code == 1 and "admin" in err, out + err)
+    admin_cfg = tmp / "admin.json"
+    admin_cfg.write_text(json.dumps({"hub": "http://127.0.0.1:%d" % PORT, "owner": "alice", "token": hub("owner", "rotate", "alice").stdout.strip()}))
+    env = dict(os.environ, MESH_CONFIG=str(admin_cfg), MESH_STATE=str(tmp / "state"), MESH_CLIENT="cli", MESH_NAME="admin-box", MESH_EXT_ID="")
+    made = subprocess.run([sys.executable, str(HERE / "mesh.py"), "invite", "--for", "dave"], env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    davecfg = tmp / "dave.json"
+    env = dict(env, MESH_CONFIG=str(davecfg))
+    joined = subprocess.run([sys.executable, str(HERE / "mesh.py"), "join", made.stdout.split("邀请码：")[1].split()[0], "--hub", "http://127.0.0.1:%d" % PORT],
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    check("the hub's admin (its first owner) can invite another person from any machine",
+          joined.returncode == 0 and json.load(open(str(davecfg)))["owner"] == "dave", made.stdout + made.stderr + joined.stderr)
+
+    import urllib.request
+    def api(path, payload, who="bob"):
+        req = urllib.request.Request("http://127.0.0.1:%d%s" % (PORT, path), data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json", "Authorization": "Bearer " + json.load(open(CFG[who]))["token"]})
+        return json.load(urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5))
+    mesh("claude:acker:k1", "whoami", owner="bob")
+    mesh("claude:ms4:c2", "send", "claude:acker", "先看后确认", owner="bob")
+    seen = api("/v1/inbox", {"client": "claude", "as": "acker", "peek": True})["messages"]
+    again = api("/v1/inbox", {"client": "claude", "as": "acker", "peek": True})["messages"]
+    check("looking at mail with peek leaves it unread", len(seen) == 1 and len(again) == 1, seen)
+    done = api("/v1/ack", {"client": "claude", "as": "acker", "ids": [seen[0]["id"]]})
+    left = api("/v1/inbox", {"client": "claude", "as": "acker"})["messages"]
+    check("acknowledging it marks it read", done["acked"] == 1 and left == [], done)
+    other = api("/v1/ack", {"client": "claude", "as": "ms4", "ids": [seen[0]["id"]]})
+    check("a session cannot acknowledge mail that is not its own", other["acked"] == 0, other)
+
     import http.client
     conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
     conn.putrequest("POST", "/v1/whoami")

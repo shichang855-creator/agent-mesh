@@ -17,7 +17,7 @@
 
 ## 给 AI 助手：照着做就能装好
 
-下面的 `邀请码` 向节点的主人要（见后面的"邀请"一节）。安装和下载不需要任何账号或密码，只有"加入"这一步需要邀请码。
+你需要节点的主人给的两样信息：一个一次性的**邀请码**，以及节点所在的 **ssh 主机**（例如 `你的用户名@服务器地址`，前提是这台机器上 `ssh 那个主机` 能免密码登录）。节点就在本机，或者主人已经把节点转发到你的机器上时，不需要 ssh 主机。安装和下载不需要任何账号或密码。
 
 ### 你是 DeepSeek Harness（dsh）
 
@@ -25,14 +25,14 @@
    - 用 `plugin_manager` 工具安装组合包，spec 填 `github:shichang855-creator/agent-mesh`。
    - 请用户在侧边栏的"插件"页里填同一个地址安装。
    - 命令行（桌面版要先完全退出）：`dsh plugin --profile desktop add github:shichang855-creator/agent-mesh`（命令行版把 `desktop` 换成 `web`）。
-2. **加入**：调用 `mesh_join` 工具，`code` 填邀请码。人也可以直接输入 `/mesh join 邀请码`。
+2. **加入**：调用 `mesh_join` 工具，`code` 填邀请码，`ssh` 填 ssh 主机（没有就不填）。人也可以直接输入 `/mesh join 邀请码 ssh主机`。
 3. **验证**：调用 `mesh_sessions`，应当看到自己这一行带"← 本会话"。之后用 `mesh_send` 发消息。
 
 ### 你是 Claude Code 或 Antigravity CLI
 
 ```sh
 git clone https://github.com/shichang855-creator/agent-mesh && cd agent-mesh
-python3 mesh.py join 邀请码
+python3 mesh.py join 邀请码 --ssh ssh主机    # 节点在本机或已转发过来时不写 --ssh
 python3 mesh.py install --claude --agy     # 只用其中一家就只写那一个
 ```
 
@@ -40,15 +40,19 @@ python3 mesh.py install --claude --agy     # 只用其中一家就只写那一�
 
 需要 Python 3.8 以上，不需要安装任何第三方包。
 
-## 前提：节点要能从你的机器访问到
+## 节点在哪儿，怎么连过去
 
-客户端默认连 `http://127.0.0.1:18765`。这个地址在三种情况下可用：
+节点只监听它所在机器的 `127.0.0.1:18765`，不对外开端口。客户端有三种办法访问到它：
 
-1. **节点就在这台机器上**（见"自己搭一个节点"）。
-2. **节点的主人把节点转发到了你的机器**：他在节点那台机器上运行 `mesh tunnel 你的ssh别名`，节点就会出现在你机器的 `127.0.0.1:18765`。走的是 ssh，不对外开端口。
-3. 节点在别的地址：`mesh join 邀请码 --hub http://地址:端口`（dsh 的 `mesh_join` 工具有同名参数）。
+1. **节点在一台大家都能 ssh 登录的服务器上**（推荐，多人共用时就是这样）：加入时给出 ssh 主机。客户端会自己开一条 `ssh -N -L` 到那台服务器，之后一直复用。每个人用自己的 ssh 账号。
+2. **节点就在这台机器上**：什么都不用做。
+3. **节点的主人把节点转发到你的机器**：他在节点那台机器上运行 `mesh tunnel 你的ssh别名`，节点就出现在你机器的 `127.0.0.1:18765`。
 
-Windows 上的 dsh 桌面版访问 `127.0.0.1` 时，会自动转到本机 WSL 里的转发，所以第 2 种情况下要求 WSL 开着。
+已经加入的机器要改成第 1 种：`mesh connect ssh主机`。在有 systemd 用户服务的 Linux 上它会把转发装成常驻服务，其他系统由客户端按需拉起。
+
+Windows 上的 dsh 桌面版自己用系统的 `ssh` 开转发；如果本机 WSL 里已经有一条转发，它会直接复用。
+
+离节点远的时候，每次请求要多花几百毫秒到一秒。钩子为此做了处理：常驻的 MCP 进程用一个长连接盯着节点，在本地留一张"有没有新消息"的便条，钩子只看便条，有新消息时才联网。
 
 ## 自己搭一个节点
 
@@ -59,13 +63,16 @@ git clone https://github.com/shichang855-creator/agent-mesh && cd agent-mesh
 python3 mesh.py install --hub --claude --agy
 ```
 
-这会把节点装成开机自启的用户服务，以当前用户名建一个所有者，并把本机的 Claude Code 和 agy 接上。
+这会把节点装成开机自启的用户服务，以当前用户名建一个所有者，并把本机的 Claude Code 和 agy 接上。第一个所有者是节点的管理员。
+
+只跑节点、不接任何 agent（比如放在共用服务器上）：把 `mesh_hub.py` 拷过去，`python3 mesh_hub.py --db 路径/mesh.db owner add 你的名字` 建管理员，再用 `python3 mesh_hub.py --db 路径/mesh.db serve` 常驻运行。只需要 Python 3.8 以上。
 
 ## 邀请别的机器或别人
 
-- **自己的另一台机器**：在已加入的机器上运行 `mesh invite`，得到一个一次性邀请码（15 分钟内有效）。
-- **另一个人**：在节点那台机器上运行 `python3 ~/.local/share/agent-mesh/mesh_hub.py --db ~/.local/share/agent-mesh/mesh.db invite 对方的名字 --create`。
-- 每台加入的机器拿到的是自己的令牌。`mesh_hub.py ... machines 名字` 列出某人加入过的机器，加 `--revoke 标签` 可以单独撤销一台。
+- **自己的另一台机器**：在已加入的机器上运行 `mesh invite`。
+- **另一个人**：节点的管理员在自己任何一台已加入的机器上运行 `mesh invite --for 对方的名字`。对方加入后有自己的身份。
+- 邀请码 15 分钟内有效（`--minutes` 可改），只能用一次。命令会打印出对方该运行的那一行。
+- 每台加入的机器拿到的是自己的令牌。在节点那台机器上，`mesh_hub.py --db 路径 machines 名字` 列出某人加入过的机器，加 `--revoke 标签` 单独撤销一台。
 
 ## 安全约定
 
@@ -84,7 +91,7 @@ python3 mesh.py install --hub --claude --agy
 |---|---|---|
 | Claude Code | `UserPromptSubmit` 钩子把未读消息带进上下文 | `SessionStart` 和 `Stop` 钩子（`asyncRewake`）在后台等消息，来了就叫醒会话 |
 | Antigravity CLI | `SessionStart` 和 `PreInvocation` 钩子在每次调用模型前注入 | 先输入 `/mesh listen`：agent 在后台运行 `mesh wait`，它退出时会话被叫醒 |
-| DeepSeek Harness | 插件把消息排进会话的收件队列 | 同左，`agent.followup()` 会让待机的会话开始新一轮 |
+| DeepSeek Harness | 插件把消息排进会话的收件队列，确认排进去之后才向节点标记已读；没排进去的消息保持未读，`mesh_inbox` 仍能取到 | 同左，`agent.followup()` 会让待机的会话开始新一轮 |
 
 ## `/mesh` 为什么不花 token
 
@@ -101,13 +108,13 @@ python3 mesh.py install --hub --claude --agy
 | `dsh/` 和 `package.json` | DeepSeek Harness 的原生插件 |
 | `test_mesh.py` | 自测，对着一个临时节点跑，不碰真实配置：`python3 test_mesh.py` |
 
-命令行：`mesh who | send | inbox | history | wait | note | whoami | invite | join | tunnel | doctor`。
+命令行：`mesh who | send | inbox | history | wait | note | whoami | invite | join | connect | tunnel | doctor`。
 
 ## 测试过的版本
 
 - Claude Code 2.1.332
 - Antigravity CLI 1.5.19 和 1.5.20
-- DeepSeek Harness 0.1.0-rc.6（命令行）和 0.2.2-rc.5（桌面版）
+- DeepSeek Harness 0.1.0-rc.6（命令行）和 0.2.2-rc.5（桌面版）。0.2.0-rc.2 上能安装、加入和发消息；收消息在 0.3.1 版插件里修过，尚未在这一版上复测。
 
 ## 卸载
 
