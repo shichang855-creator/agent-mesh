@@ -282,6 +282,14 @@ try:
     other = api("/v1/ack", {"client": "claude", "as": "ms4", "ids": [seen[0]["id"]]})
     check("a session cannot acknowledge mail that is not its own", other["acked"] == 0, other)
 
+    first = api("/v1/send", {"client": "claude", "as": "ms4", "to": "claude:acker", "body": "只该存一次", "key": "k-123"})
+    again = api("/v1/send", {"client": "claude", "as": "ms4", "to": "claude:acker", "body": "只该存一次", "key": "k-123"})
+    other = api("/v1/send", {"client": "claude", "as": "ms4", "to": "claude:acker", "body": "另一条", "key": "k-456"})
+    got = api("/v1/inbox", {"client": "claude", "as": "acker"})["messages"]
+    check("a send repeated with the same key is stored once and answered with the first result",
+          first["id"] == again["id"] and again.get("duplicate") is True and other["id"] != first["id"]
+          and [m["body"] for m in got] == ["只该存一次", "另一条"], (first, again, got))
+
     import http.client
     conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
     conn.putrequest("POST", "/v1/whoami")

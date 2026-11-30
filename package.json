@@ -1,6 +1,6 @@
 {
   "name": "agent-mesh-dsh",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "agent-mesh for DeepSeek Harness: sessions join a shared hub, exchange messages with other agents' sessions (Claude Code, Antigravity, other dsh) and are woken by them",
   "type": "module",
   "main": "dsh/index.js",

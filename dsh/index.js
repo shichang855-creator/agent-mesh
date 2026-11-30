@@ -111,7 +111,7 @@ async function ensureForward(hub, sshHost) {
 async function call(settings, path, payload, options = {}) {
 	if (!settings) throw new Error(NOT_JOINED);
 	const send = () => {
-		const signals = [AbortSignal.timeout(options.timeoutMs ?? 8e3)];
+		const signals = [AbortSignal.timeout(options.timeoutMs ?? 15e3)];
 		if (options.signal) signals.push(options.signal);
 		return fetch(settings.hub + path, {
 			method: "POST",
@@ -123,15 +123,21 @@ async function call(settings, path, payload, options = {}) {
 			signal: AbortSignal.any(signals)
 		});
 	};
+	/** The hub did not answer: the request may or may not have arrived. */
+	const unreachable = (message, cause) => Object.assign(new Error(message, { cause }), { unreachable: true });
 	let response;
 	try {
 		response = await send();
 	} catch (error) {
 		if (options.signal?.aborted) throw error;
 		const why = error instanceof Error ? error.message : String(error);
-		if (!settings.ssh) throw new Error(`连不上 mesh 节点 ${settings.hub}（${why}）`, { cause: error });
-		if (!await ensureForward(settings.hub, settings.ssh)) throw new Error(`连不上 mesh 节点：通过 ssh ${settings.ssh} 的转发没有建起来。先确认这台机器上 ssh ${settings.ssh} 能免密码登录。`, { cause: error });
-		response = await send();
+		if (!settings.ssh) throw unreachable(`连不上 mesh 节点 ${settings.hub}（${why}）`, error);
+		if (!await ensureForward(settings.hub, settings.ssh)) throw unreachable(`连不上 mesh 节点：通过 ssh ${settings.ssh} 的转发没有建起来。先确认这台机器上 ssh ${settings.ssh} 能免密码登录。`, error);
+		try {
+			response = await send();
+		} catch (again) {
+			throw unreachable(`连不上 mesh 节点 ${settings.hub}（${again instanceof Error ? again.message : String(again)}）`, again);
+		}
 	}
 	const body = await response.json().catch(() => ({}));
 	if (!response.ok) throw new Error(body.error || `节点返回 HTTP ${response.status}`);
@@ -415,7 +421,12 @@ export function apply(ctx, config) {
 		output: text,
 		async execute(args, exec) {
 			const { me } = await caller(exec);
-			const got = await scoped(me, "/v1/send", { to: args.to, body: args.text, reply_to: args.reply_to }, { signal: exec.signal });
+			// the key lets the hub recognise a repeat, so trying again after a lost reply is safe
+			const message = { to: args.to, body: args.text, reply_to: args.reply_to, key: crypto.randomUUID() };
+			const got = await scoped(me, "/v1/send", message, { signal: exec.signal }).catch((error) => {
+				if (!error?.unreachable || exec.signal?.aborted) throw error;
+				return scoped(me, "/v1/send", message, { signal: exec.signal });
+			});
 			return `已发给 ${got.to}（#${got.id}）。${got.online ? "对方在线。" : "对方现在不在线，上线或下次干活时会收到。"}`;
 		}
 	}));

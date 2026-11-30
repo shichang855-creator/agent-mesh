@@ -38,6 +38,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -75,6 +76,10 @@ INSTRUCTIONS = (
 
 class MeshError(Exception):
     pass
+
+
+class Unreachable(MeshError):
+    """The hub did not answer: the request may or may not have arrived."""
 
 
 # ----------------------------------------------------------------- hub access
@@ -140,7 +145,7 @@ _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # for t
 _kept = threading.local()       # one kept-alive connection per thread and hub
 
 
-def post(hub, token, path, payload=None, timeout=8, ssh_host=None):
+def post(hub, token, path, payload=None, timeout=15, ssh_host=None):
     """One JSON call to a hub. The connection is kept open between calls of the same thread,
     which halves the cost of a call when the hub is far away. Proxies are never used."""
     hub = hub.rstrip("/")
@@ -172,8 +177,8 @@ def post(hub, token, path, payload=None, timeout=8, ssh_host=None):
                 forwarded = True
                 if ensure_forward(hub, ssh_host):
                     continue
-                raise MeshError("连不上 mesh 节点：通过 ssh %s 的转发没有建起来。先确认 ssh %s 能免密码登录。" % (ssh_host, ssh_host))
-            raise MeshError("连不上 mesh 节点 %s（%s）" % (hub, err))
+                raise Unreachable("连不上 mesh 节点：通过 ssh %s 的转发没有建起来。先确认 ssh %s 能免密码登录。" % (ssh_host, ssh_host))
+            raise Unreachable("连不上 mesh 节点 %s（%s）" % (hub, err))
         try:
             got = json.loads(data.decode("utf-8") or "{}")
         except ValueError:
@@ -181,15 +186,15 @@ def post(hub, token, path, payload=None, timeout=8, ssh_host=None):
         if resp.status != 200:
             raise MeshError(got.get("error") or "节点返回 HTTP %d" % resp.status)
         return got
-    raise MeshError("连不上 mesh 节点 %s" % hub)
+    raise Unreachable("连不上 mesh 节点 %s" % hub)
 
 
-def call(path, payload=None, timeout=8):
+def call(path, payload=None, timeout=15):
     cfg = config()
     return post(cfg["hub"], cfg.get("token", ""), path, payload, timeout, cfg.get("ssh"))
 
 
-def scoped(me, path, timeout=8, **extra):
+def scoped(me, path, timeout=15, **extra):
     """A call made as this session."""
     payload = {"client": me["client"], "as": me["name"]}
     payload.update(extra)
@@ -492,7 +497,11 @@ def history_text(messages):
 
 def do_send(me, to, text, reply_to=None):
     register(me)
-    got = scoped(me, "/v1/send", to=to, body=text, reply_to=reply_to)
+    key = uuid.uuid4().hex      # lets the hub recognise a repeat, so trying again after a lost reply is safe
+    try:
+        got = scoped(me, "/v1/send", to=to, body=text, reply_to=reply_to, key=key)
+    except Unreachable:
+        got = scoped(me, "/v1/send", to=to, body=text, reply_to=reply_to, key=key)
     return "已发给 %s（#%d）。%s" % (
         got["to"], got["id"], "对方在线。" if got["online"] else "对方现在不在线，上线或下次干活时会收到。")
 

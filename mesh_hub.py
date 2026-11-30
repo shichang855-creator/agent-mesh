@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
   from_owner TEXT NOT NULL, from_client TEXT NOT NULL, from_name TEXT NOT NULL,
   to_owner TEXT NOT NULL, to_client TEXT, to_name TEXT,
-  body TEXT NOT NULL, reply_to INTEGER, read_ts REAL, read_by TEXT);
+  body TEXT NOT NULL, reply_to INTEGER, read_ts REAL, read_by TEXT, ckey TEXT);
 CREATE INDEX IF NOT EXISTS messages_unread ON messages(to_owner, read_ts);
 CREATE TABLE IF NOT EXISTS tokens(
   token_sha TEXT PRIMARY KEY, owner TEXT NOT NULL, label TEXT, created REAL NOT NULL);
@@ -122,6 +122,11 @@ class Store:
             have = [row[1] for row in self.db.execute("PRAGMA table_info(sessions)")]
             if "ephemeral" not in have:      # database created before this column existed
                 self.db.execute("ALTER TABLE sessions ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0")
+            have = [row[1] for row in self.db.execute("PRAGMA table_info(messages)")]
+            if "ckey" not in have:           # the sender's own key for a message, see send()
+                self.db.execute("ALTER TABLE messages ADD COLUMN ckey TEXT")
+            self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS messages_ckey ON "
+                            "messages(from_owner, from_client, from_name, ckey) WHERE ckey IS NOT NULL")
             have = [row[1] for row in self.db.execute("PRAGMA table_info(owners)")]
             if "admin" not in have:          # the first owner of a hub administers it
                 self.db.execute("ALTER TABLE owners ADD COLUMN admin INTEGER NOT NULL DEFAULT 0")
@@ -390,7 +395,27 @@ class Store:
         return found[0]["owner"], found[0]["client"], found[0]["name"]
 
     # ---- messages -----------------------------------------------------------
-    def send(self, owner, client, name, to, body, reply_to=None):
+    def _reachable(self, to_owner, to_client, to_name):
+        for item in self.sessions():
+            if item["owner"] == to_owner and item["online"] and (
+                    to_name is None or (item["client"], item["name"]) == (to_client, to_name)):
+                return True
+        return False
+
+    def send(self, owner, client, name, to, body, reply_to=None, key=None):
+        """Store a message. `key` is the sender's own id for it: a sender whose request got
+        through but whose reply was lost can repeat the call with the same key and gets the
+        first result back instead of a second copy of the message."""
+        key = re.sub(r"[^A-Za-z0-9_-]", "", str(key))[:64] if key else None
+        if key:
+            with self.lock:
+                first = self.db.execute(
+                    "SELECT id, to_owner, to_client, to_name FROM messages WHERE from_owner=? AND from_client=? "
+                    "AND from_name=? AND ckey=?", (owner, client, name, key)).fetchone()
+            if first:
+                return {"id": first["id"], "to": label(first["to_owner"], first["to_client"], first["to_name"]),
+                        "online": self._reachable(first["to_owner"], first["to_client"], first["to_name"]),
+                        "duplicate": True}
         if not isinstance(body, str) or not body.strip():
             raise Refused(400, "message text is empty")
         if len(body) > MAX_BODY:
@@ -420,18 +445,14 @@ class Store:
                 raise Refused(429, "this session sent %d messages in the last %d minutes; stop and wait for your user"
                               % (recent, RATE_WINDOW // 60))
             cur = self.db.execute(
-                "INSERT INTO messages(ts, from_owner, from_client, from_name, to_owner, to_client, to_name, body, reply_to)"
-                " VALUES(?,?,?,?,?,?,?,?,?)",
-                (now, owner, client, name, to_owner, to_client, to_name, body, reply_to))
+                "INSERT INTO messages(ts, from_owner, from_client, from_name, to_owner, to_client, to_name, body, reply_to, ckey)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (now, owner, client, name, to_owner, to_client, to_name, body, reply_to, key))
             self.db.commit()
             mid = cur.lastrowid
             self.arrived.notify_all()
-        online = False
-        for item in self.sessions():
-            if item["owner"] == to_owner and item["online"] and (
-                    to_name is None or (item["client"], item["name"]) == (to_client, to_name)):
-                online = True
-        return {"id": mid, "to": label(to_owner, to_client, to_name), "online": online}
+        return {"id": mid, "to": label(to_owner, to_client, to_name),
+                "online": self._reachable(to_owner, to_client, to_name)}
 
     def _unread_where(self, own_only):
         # mail for this session, or mail for "any session of this owner" that this session did not send
@@ -622,7 +643,7 @@ class Handler(BaseHTTPRequestHandler):
             store.bye(owner, client, name)
             return {"ok": True}
         if path == "/v1/send":
-            return store.send(owner, client, name, req.get("to"), req.get("body"), req.get("reply_to"))
+            return store.send(owner, client, name, req.get("to"), req.get("body"), req.get("reply_to"), req.get("key"))
         if path == "/v1/inbox":
             messages = store.inbox(owner, client, name, bool(req.get("peek")),
                                    bool(req.get("own_only")), req.get("limit"))
