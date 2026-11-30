@@ -40,6 +40,9 @@ JOIN_FAILS, JOIN_WINDOW = 20, 600    # wrong codes tolerated per window (s) befo
 MAX_BODY = 8000           # characters per message
 RATE_N, RATE_WINDOW = 30, 600   # at most N messages per sender session per window (s)
 
+# A name a client made up because the session has none of its own. Such a session can still
+# send and receive, but it is not worth a line in everyone's list.
+PLACEHOLDER_RE = re.compile(r"^(untitled|unnamed|conv)-[0-9a-z-]*$")
 OWNER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 CLIENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,15}$")
 
@@ -238,12 +241,18 @@ class Store:
         user renames a conversation, so a new name under a known ext_id is a rename: the row
         and its unread mail move to the new name. info["offline"] records a session that
         exists but is not connected (pre-registration), without marking it online.
-        info["ephemeral"] marks a session with no name of its own (a headless run, an untitled
-        conversation, a person at a terminal): it is listed only while it is online."""
+        info["ephemeral"] says how the session is listed: 0 a named session, listed while it
+        is recent; 1 a passing one (a headless run, an auto-titled conversation, a person at a
+        terminal), listed only while online; 2 one with no name at all, not listed."""
         now = time.time()
         ext = info.get("ext_id")
         offline = bool(info.get("offline"))
-        brief = 1 if info.get("ephemeral") else 0
+        try:
+            brief = max(0, min(int(info.get("ephemeral") or 0), 2))
+        except (TypeError, ValueError):
+            brief = 1
+        if PLACEHOLDER_RE.match(name):
+            brief = 2
         with self.lock:
             if ext:
                 old = self.db.execute(
@@ -302,7 +311,9 @@ class Store:
                             (owner, client, name))
             self.db.commit()
 
-    def sessions(self, everything=False):
+    def sessions(self, everything=False, me=None):
+        """The list as shown: named sessions seen recently, passing ones while online, and
+        always the caller's own row (me = (owner, client, name))."""
         now = time.time()
         with self.lock:
             rows = self.db.execute("SELECT * FROM sessions ORDER BY owner, client, name").fetchall()
@@ -313,9 +324,15 @@ class Store:
             item["idle_secs"] = int(now - row["last_seen"])
             item["label"] = label(row["owner"], row["client"], row["name"])
             item.pop("gone")
-            item["ephemeral"] = bool(row["ephemeral"])
-            if everything or item["online"] or (
-                    not row["ephemeral"] and now - row["last_seen"] < ACTIVE_DAYS * 86400):
+            item["ephemeral"] = int(row["ephemeral"])
+            mine = me is not None and (row["owner"], row["client"], row["name"]) == tuple(me)
+            if row["ephemeral"] >= 2:
+                shown = False
+            elif row["ephemeral"] == 1:
+                shown = item["online"]
+            else:
+                shown = now - row["last_seen"] < ACTIVE_DAYS * 86400
+            if everything or mine or shown:
                 out.append(item)
         return out
 
@@ -538,7 +555,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/whoami":
             return {"owner": owner, "accept": who["accept"], "version": VERSION}
         if path == "/v1/sessions":
-            found = store.sessions(everything=bool(req.get("all")))
+            me = None
+            if req.get("as"):
+                me = (owner, clean_client(req.get("client")), clean_name(req.get("as"), "as"))
+            found = store.sessions(everything=bool(req.get("all")), me=me)
             for item in found:
                 if item["owner"] != owner:
                     item["ext_id"] = None
@@ -557,7 +577,7 @@ class Handler(BaseHTTPRequestHandler):
             info = {k: (str(req[k])[:300] if req.get(k) is not None else None)
                     for k in ("host", "model", "cwd", "note", "state", "ext_id")}
             info["offline"] = bool(req.get("offline"))
-            info["ephemeral"] = bool(req.get("ephemeral"))
+            info["ephemeral"] = req.get("ephemeral")
             store.register(owner, client, name, info)
             out = store.unread(owner, client, name)
             out.update(owner=owner, label=label(owner, client, name))

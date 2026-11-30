@@ -280,7 +280,8 @@ def identify(client=None, hint=None):
     client = client or os.environ.get("MESH_CLIENT") or detect_client()
     host = socket.gethostname()
     me = {"client": client, "host": host, "ext_id": None, "cwd": None, "state": None,
-          "pid": None, "kind": None, "entrypoint": None, "known": True, "ephemeral": False}
+          "pid": None, "kind": None, "entrypoint": None, "known": True, "ephemeral": 0}
+    # ephemeral: 0 a named session; 1 a passing one, listed only while online; 2 no name at all, not listed
     name = None
     if client == "claude":
         info = claude_session(hint)
@@ -294,11 +295,11 @@ def identify(client=None, hint=None):
         if not name:
             name = "unnamed-" + me["ext_id"][:6] if me["ext_id"] else "claude-" + host
             me["known"] = bool(me["ext_id"])
-            me["ephemeral"] = True
+            me["ephemeral"] = 2
+        elif info.get("nameSource") not in ("user", "collision", "hook", "peer"):
+            me["ephemeral"] = 2     # a name Claude Code made up itself, e.g. "home-3f" while the resume picker is open
         if me["entrypoint"] and me["entrypoint"] != "cli":     # a headless run
-            me["ephemeral"] = True
-        if info.get("nameSource") == "auto":    # a name Claude Code made up, e.g. while the resume picker is open
-            me["ephemeral"] = True
+            me["ephemeral"] = max(me["ephemeral"], 1)
     elif client == "agy":
         me["pid"] = agy_process()
         conv = agy_conversation(hint, me["pid"])
@@ -307,14 +308,16 @@ def identify(client=None, hint=None):
         if conv:
             title, me["state"] = agy_meta(conv)
             name = title or "conv-" + conv[:8]
-            me["ephemeral"] = not title
+            me["ephemeral"] = 0 if title else 2
         else:
-            name, me["known"], me["ephemeral"] = "agy-" + host, False, True
+            name, me["known"], me["ephemeral"] = "agy-" + host, False, 2
     else:
         name = "%s@%s" % (getpass.getuser(), host)
         me["cwd"] = os.getcwd()
-        me["ephemeral"] = True
+        me["ephemeral"] = 1
     me["name"] = clean(os.environ.get("MESH_NAME") or name)
+    if os.environ.get("MESH_NAME") and client != "cli":
+        me["ephemeral"] = 0         # a name given on purpose is a name
     if "MESH_EXT_ID" in os.environ:      # explicit identity, for other clients and for tests
         me["ext_id"] = os.environ["MESH_EXT_ID"] or None
         me["known"] = True
@@ -441,7 +444,7 @@ def run_tool(name, args):
         return "本会话是 %s（%s）。未读消息 %d 条。" % (got["label"], me["host"], got["unread"])
     if name == "mesh_sessions":
         register(me)
-        return roster(call("/v1/sessions", {"all": bool(args.get("all"))})["sessions"], me, owner)
+        return roster(scoped(me, "/v1/sessions", all=bool(args.get("all")))["sessions"], me, owner)
     if name == "mesh_send":
         return do_send(me, args.get("to"), args.get("text"), args.get("reply_to"))
     if name == "mesh_inbox":
@@ -555,8 +558,33 @@ def pending(client, hint, own_only=False):
     return got["messages"], owner_name()
 
 
+LIST_COMMAND = re.compile(r"^/mesh(\s+(-a|--all|all))?$")
+
+
+def listing(client, hint, everything):
+    """The session list as plain text, for a hook that answers /mesh itself."""
+    try:
+        me = identify(client, hint)
+        if me["known"]:
+            register(me, timeout=4)
+        return roster(scoped(me, "/v1/sessions", timeout=4, all=everything)["sessions"], me, owner_name())
+    except MeshError as err:
+        return str(err)
+
+
 def hook_claude(hint):
-    """UserPromptSubmit: plain text on stdout is added to Claude's context."""
+    """UserPromptSubmit: plain text on stdout is added to Claude's context.
+
+    A bare /mesh is answered here and never reaches the model: the hook blocks the prompt and
+    its reason, the session list, is shown to the user. That costs no tokens. /mesh followed
+    by a request ("/mesh tell agy:ms4 ...") passes through to the skill as before."""
+    asked = LIST_COMMAND.match(str(hint.get("prompt") or "").strip())
+    if asked:
+        print(json.dumps({
+            "decision": "block", "reason": listing("claude", hint, bool(asked.group(1))),
+            "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True},
+        }, ensure_ascii=False))
+        return 0
     messages, owner = pending("claude", hint)
     if messages:
         print(frame(messages, owner))
@@ -578,6 +606,13 @@ def hook_agy(hint):
     plain form is used: with the documented metadata.user_markdown added, agy 1.5.19 rejects
     the whole result ("cannot convert string to message") and the message is lost."""
     out = {}
+    asked = LIST_COMMAND.match(str(hint.get("lastUserInput") or "").strip())
+    if asked and hint.get("hookEventName") == "PreInvocation":
+        # a bare /mesh: show the list and stop before the model is called, so it costs no tokens
+        print(json.dumps({
+            "injectSteps": [{"errorMessage": {"userMessage": listing("agy", hint, bool(asked.group(1)))}}],
+            "terminationBehavior": "terminate"}, ensure_ascii=False))
+        return 0
     try:
         messages, owner = pending("agy", hint)
         if messages:
@@ -690,7 +725,7 @@ def cmd_whoami(args):
 
 def cmd_who(args):
     me = identify()
-    print(roster(call("/v1/sessions", {"all": args.all})["sessions"], me, owner_name()))
+    print(roster(scoped(me, "/v1/sessions", all=args.all)["sessions"], me, owner_name()))
     return 0
 
 

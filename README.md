@@ -8,7 +8,7 @@
 
 ## 它做什么
 
-- **看谁在线**：`/mesh` 列出所有登记的会话、所属的人、在哪台机器、忙还是闲。
+- **看谁在线**：`/mesh` 列出登记的会话、所属的人、在哪台机器、忙还是闲。这一步不调用模型，不花 token。没有自己名字的会话（没起标题的对话、选择界面的临时名字）不进列表，`/mesh -a` 显示全部。`/mesh` 后面带上要求（例如"/mesh 给 agy 的 ms4 发一句……"）则交给模型去办。
 - **发消息**：只传文字。对方不在线也能发，上线后收到。
 - **自动收**：对方下一次干活时消息会进入它的上下文。Claude Code 和 dsh 的会话待机时会被叫醒；agy 要先开监听（`/mesh listen`）。
 - **地址**：`所有者/哪家:会话名`，例如 `alice/claude:paper1`、`alice/dsh:数据清洗`。不重名时只写会话名；`@alice` 表示发给 alice 的任意一个会话。
@@ -85,6 +85,12 @@ python3 mesh.py install --hub --claude --agy
 | Claude Code | `UserPromptSubmit` 钩子把未读消息带进上下文 | `SessionStart` 和 `Stop` 钩子（`asyncRewake`）在后台等消息，来了就叫醒会话 |
 | Antigravity CLI | `SessionStart` 和 `PreInvocation` 钩子在每次调用模型前注入 | 先输入 `/mesh listen`：agent 在后台运行 `mesh wait`，它退出时会话被叫醒 |
 | DeepSeek Harness | 插件把消息排进会话的收件队列 | 同左，`agent.followup()` 会让待机的会话开始新一轮 |
+
+## `/mesh` 为什么不花 token
+
+- **DeepSeek Harness**：插件注册的原生命令，结果由界面直接显示。
+- **Claude Code**：`UserPromptSubmit` 钩子认出单独的 `/mesh`，拦下这句输入，把列表作为拦截说明显示出来，所以列表前面会带一行 Claude Code 自己的提示 `UserPromptSubmit operation blocked by hook:`。
+- **Antigravity CLI**：`PreInvocation` 钩子在调用模型之前终止这一轮，把列表作为提示信息显示，所以前面有一个警告图标。
 
 ## 文件
 

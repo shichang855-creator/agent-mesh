@@ -208,6 +208,32 @@ try:
     code, out, err = fresh("whoami")
     check("rotating an owner's token also cuts off machines that joined by invite", code == 1 and "unknown token" in err, out + err)
 
+    env = dict(os.environ, MESH_CONFIG=CFG["bob"], MESH_STATE=str(tmp / "state"), MESH_CLIENT="cli", MESH_NAME="untitled-1a2b3c4d", MESH_EXT_ID="")
+    def nameless(*args):
+        out = subprocess.run([sys.executable, str(HERE / "mesh.py")] + list(args), env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        return out.returncode, out.stdout.strip(), out.stderr.strip()
+    nameless("whoami")
+    code, own, err = nameless("who")
+    code, out, err = mesh("cli:bob-laptop", "who", owner="bob")
+    code2, out2, _ = mesh("cli:bob-laptop", "who", "-a", owner="bob")
+    check("a session with no name is not listed for others even while online, only with -a",
+          "untitled-1a2b3c4d" not in out and "untitled-1a2b3c4d" in out2, out)
+    check("but it always sees its own row", "untitled-1a2b3c4d" in own and "本会话" in own, own)
+
+    code, out, err = mesh("claude:ms4:c2", "hook", "claude-prompt", stdin=json.dumps({"prompt": "/mesh"}), owner="bob")
+    block = json.loads(out)
+    check("Claude prompt hook answers a bare /mesh itself and blocks the prompt",
+          block["decision"] == "block" and "bob/claude:ms4" in block["reason"] and "本会话" in block["reason"]
+          and block["hookSpecificOutput"]["suppressOriginalPrompt"] is True, out)
+    code, out, err = mesh("claude:ms4:c2", "hook", "claude-prompt", stdin=json.dumps({"prompt": "/mesh 给 cowork 发一句"}), owner="bob")
+    check("/mesh with a request is left to the model", "decision" not in out, out)
+    code, out, err = mesh("agy:blood-sugar:a1", "hook", "agy-pre",
+                          stdin=json.dumps({"conversationId": "a1", "hookEventName": "PreInvocation", "lastUserInput": "/mesh"}), owner="bob")
+    stop = json.loads(out)
+    check("agy hook answers a bare /mesh and stops before the model",
+          stop["terminationBehavior"] == "terminate" and "bob/agy:blood-sugar" in stop["injectSteps"][0]["errorMessage"]["userMessage"], out)
+
     import http.client
     conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
     conn.putrequest("POST", "/v1/whoami")

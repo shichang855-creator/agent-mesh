@@ -80,7 +80,11 @@ function clean(text) {
 	return String(text).replace(/[\x00-\x1f\x7f]/g, " ").replace(/[/:]/g, "-").trim().replace(/^@+/, "").trim().slice(0, 64);
 }
 
-/** Who a session is on the mesh. A title the user gave is a name; anything else is listed only while online. */
+/**
+ * Who a session is on the mesh. ephemeral says how it is listed: 0 a title the user gave,
+ * listed while recent; 1 a title the harness made up, listed only while online; 2 no title
+ * yet, not listed (it can still send and receive).
+ */
 function identify(ctx, agent, client) {
 	const snapshot = ctx.get("sessionTitle")?.get(agent.session);
 	const title = clean(snapshot?.title ?? "");
@@ -91,7 +95,7 @@ function identify(ctx, agent, client) {
 		host: hostname(),
 		cwd: agent.session.header?.cwd,
 		state: agent.status === "running" ? "busy" : "idle",
-		ephemeral: !(title && snapshot?.source?.kind === "user")
+		ephemeral: !title ? 2 : snapshot?.source?.kind === "user" ? 0 : 1
 	};
 }
 
@@ -247,7 +251,7 @@ export function apply(ctx, config) {
 				if (asked) return { kind: "success", text: await joinMesh(asked[1], void 0, signal) };
 				const me = identify(ctx, agent, client);
 				await present(me, { signal });
-				const got = await call(settings, "/v1/sessions", {}, { signal });
+				const got = await scoped(me, "/v1/sessions", {}, { signal });
 				return { kind: "success", text: roster(got.sessions, me, owner()) };
 			} catch (error) {
 				return { kind: "error", text: error instanceof Error ? error.message : String(error) };
@@ -296,7 +300,7 @@ export function apply(ctx, config) {
 		output: text,
 		async execute(args, exec) {
 			const { me } = await caller(exec);
-			const got = await call(settings, "/v1/sessions", { all: Boolean(args.all) }, { signal: exec.signal });
+			const got = await scoped(me, "/v1/sessions", { all: Boolean(args.all) }, { signal: exec.signal });
 			return roster(got.sessions, me, owner());
 		}
 	}));
