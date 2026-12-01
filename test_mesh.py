@@ -402,6 +402,54 @@ try:
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
     check("mesh phone refuses to listen on every network", code.returncode == 1 and "0.0.0.0" in code.stderr, code.stderr)
 
+    # ---- close collaborators: another owner whose messages may wake and be answered ----
+    ecode = hub("invite", "erin", "--create").stdout.split()[0]
+    status, got = call("/v1/join", {"code": ecode, "label": "erin-pc"})
+    erin = got["token"]
+    call("/v1/register", {"client": "claude", "as": "paper"}, erin)
+    mesh("claude:acker:k1", "inbox", owner="bob")                       # start from an empty box
+    call("/v1/send", {"client": "claude", "as": "paper", "to": "bob/claude:acker", "body": "外人发的第一条"}, erin)
+    status, got = call("/v1/wait", {"client": "claude", "as": "acker", "own_only": True, "timeout": 0.2}, bob_token)
+    check("a message from someone who is not a collaborator does not count for waking",
+          got.get("unread") == 1 and got.get("unread_own") == 0, got)
+    code, out, err = mesh("claude:acker:k1", "inbox", owner="bob")
+    check("and is shown as information only", "外人发的第一条" in out and "先告诉主人" in out and "密切合作者" not in out, out)
+    code, out, err = mesh("claude:acker:k1", "trust", "nobody-by-that-name", owner="bob")
+    check("naming an unknown person as collaborator is refused", code == 1 and "no owner" in err, out + err)
+    code, out, err = mesh("claude:acker:k1", "trust", "bob", owner="bob")
+    check("naming yourself is refused", code == 1, out + err)
+    code, out, err = mesh("claude:acker:k1", "trust", "erin", owner="bob")
+    check("mesh trust names a collaborator", code == 0 and "erin" in out, out + err)
+    call("/v1/send", {"client": "claude", "as": "paper", "to": "bob/claude:acker", "body": "合作者发的"}, erin)
+    status, got = call("/v1/wait", {"client": "claude", "as": "acker", "own_only": True, "timeout": 0.2}, bob_token)
+    check("a collaborator's message counts for waking", got.get("unread_own") == 1, got)
+    code, out, err = mesh("claude:acker:k1", "who", owner="bob")
+    check("the list marks a collaborator's sessions", any("erin/claude:paper" in line and "合作者" in line for line in out.splitlines()), out)
+    code, out, err = mesh("claude:acker:k1", "hook", "claude-prompt", stdin="{}", owner="bob")
+    check("and is shown under the collaborator rule: answer, but do not act or hand anything over",
+          "合作者发的" in out and "密切合作者" in out and "直接答" in out and "不要把主人的文件" in out and "先告诉主人" not in out, out + err)
+    status, got = call("/v1/wait", {"client": "claude", "as": "paper", "own_only": True, "timeout": 0.2}, erin)
+    mesh("claude:acker:k1", "send", "erin/claude:paper", "回给合作者", owner="bob")
+    status, got = call("/v1/wait", {"client": "claude", "as": "paper", "own_only": True, "timeout": 0.2}, erin)
+    check("trust goes one way: the other side is not woken unless it trusts back", got.get("unread") == 1 and got.get("unread_own") == 0, got)
+    code, out, err = mesh("claude:acker:k1", "trust", "erin", "--remove", owner="bob")
+    call("/v1/send", {"client": "claude", "as": "paper", "to": "bob/claude:acker", "body": "取消之后发的"}, erin)
+    status, got = call("/v1/wait", {"client": "claude", "as": "acker", "own_only": True, "timeout": 0.2}, bob_token)
+    check("removing the collaborator puts their messages back behind the owner", code == 0 and got.get("unread_own") == 0 and got.get("unread") == 1, (out, got))
+    mesh("claude:acker:k1", "inbox", owner="bob")
+
+    # without /proc (macOS): the same process facts must come out of `ps`
+    probe = ("import json, os, mesh; print(json.dumps([[p for p, _ in mesh.parents()], "
+             "mesh.parents()[0][1], mesh.started(os.getppid()) == mesh.started(os.getppid()), mesh.started(1 << 30)]))")
+    seen = {}
+    for label_, extra in (("proc", {}), ("ps", {"MESH_NO_PROC": "1"})):
+        got = subprocess.run([sys.executable, "-c", probe], cwd=str(HERE), env=dict(os.environ, **extra),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        seen[label_] = json.loads(got.stdout) if got.returncode == 0 else got.stderr
+    check("process ancestry read through ps matches /proc (the path macOS takes)",
+          isinstance(seen["ps"], list) and seen["ps"][0] == seen["proc"][0] and seen["ps"][1] == seen["proc"][1]
+          and seen["ps"][2] is True and seen["ps"][3] is None and len(seen["ps"][0]) >= 1, seen)
+
     import http.client
     conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
     conn.putrequest("POST", "/v1/whoami")

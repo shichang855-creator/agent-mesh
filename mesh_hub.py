@@ -11,6 +11,7 @@ phone and writes to the sessions as themself (see mesh_app.html).
     mesh_hub.py serve                      run the hub
     mesh_hub.py owner add NAME             create an owner, print the token once
     mesh_hub.py owner list|disable|enable|rotate|accept ...
+    mesh_hub.py owner trust|untrust NAME OTHER   OTHER's messages may wake NAME's sessions
     mesh_hub.py invite NAME [--create]     one-time code that lets a new machine or person join
     mesh_hub.py invite NAME --person       one-time code for that person's own login on the /app page
     mesh_hub.py machines NAME              machines that joined by invite; --revoke LABEL cuts one off
@@ -35,7 +36,7 @@ import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 DEFAULT_PORT = 18765
 DEFAULT_DB = os.path.expanduser("~/agent_mesh/mesh.db")
 ONLINE_SECS = 90          # a session is online if it was heard from this recently
@@ -58,7 +59,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS owners(
   name TEXT PRIMARY KEY, token_sha TEXT UNIQUE NOT NULL,
   accept TEXT NOT NULL DEFAULT 'all', disabled INTEGER NOT NULL DEFAULT 0,
-  created REAL NOT NULL, admin INTEGER NOT NULL DEFAULT 0);
+  created REAL NOT NULL, admin INTEGER NOT NULL DEFAULT 0, trusted TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS sessions(
   owner TEXT NOT NULL, client TEXT NOT NULL, name TEXT NOT NULL, ext_id TEXT,
   host TEXT, model TEXT, cwd TEXT, note TEXT, state TEXT,
@@ -140,6 +141,9 @@ class Store:
             if "admin" not in have:          # the first owner of a hub administers it
                 self.db.execute("ALTER TABLE owners ADD COLUMN admin INTEGER NOT NULL DEFAULT 0")
                 self.db.execute("UPDATE owners SET admin=1 WHERE name=(SELECT name FROM owners ORDER BY created LIMIT 1)")
+            have = [row[1] for row in self.db.execute("PRAGMA table_info(owners)")]
+            if "trusted" not in have:        # other owners whose messages may wake this owner's sessions
+                self.db.execute("ALTER TABLE owners ADD COLUMN trusted TEXT NOT NULL DEFAULT ''")
             for table in ("tokens", "invites"):      # a person's own login, as opposed to a machine's
                 have = [row[1] for row in self.db.execute("PRAGMA table_info(%s)" % table)]
                 if "person" not in have:
@@ -259,6 +263,31 @@ class Store:
             done = self.db.execute("DELETE FROM tokens WHERE token_sha=?", (sha(token),)).rowcount
             self.db.commit()
         return done
+
+    def trusted(self, owner):
+        """The other owners this owner has named as close collaborators."""
+        with self.lock:
+            row = self.db.execute("SELECT trusted FROM owners WHERE name=?", (owner,)).fetchone()
+        return [name for name in (row["trusted"] if row else "").split(",") if name]
+
+    def trust(self, owner, other, on=True):
+        """Name (or stop naming) another owner as a close collaborator: their messages count
+        like the owner's own when deciding whether to wake a session, and are shown under a
+        rule that lets the session answer without waiting for its user."""
+        other = str(other or "").strip().lower()
+        with self.lock:
+            if on:
+                if other == owner:
+                    raise Refused(400, "that is yourself; your own sessions are trusted already")
+                if not self.db.execute("SELECT 1 FROM owners WHERE name=?", (other,)).fetchone():
+                    raise Refused(404, "no owner %s" % other)
+            names = [name for name in self.trusted(owner) if name != other]
+            if on:
+                names.append(other)
+            self.db.execute("UPDATE owners SET trusted=? WHERE name=?", (",".join(sorted(names)), owner))
+            self.db.commit()
+        self.event(owner, "trust" if on else "untrust", other)
+        return sorted(names)
 
     def set_owner(self, name, **fields):
         with self.lock:
@@ -484,8 +513,9 @@ class Store:
         # mail for this session, or mail for "any session of this owner" that this session did not send
         clause = ("to_owner=? AND read_ts IS NULL AND ((to_client=? AND to_name=?) OR "
                   "(to_name IS NULL AND NOT (from_owner=? AND from_client=? AND from_name=?)))")
-        if own_only:
-            clause += " AND from_owner=to_owner"
+        if own_only:       # the owner's own sessions, and the owners named as close collaborators
+            clause += (" AND (from_owner=to_owner OR instr(',' || (SELECT trusted FROM owners WHERE name=to_owner)"
+                       " || ',', ',' || from_owner || ',') > 0)")
         return clause
 
     def unread(self, owner, client, name):
@@ -532,7 +562,7 @@ class Store:
                 self.db.executemany("UPDATE messages SET read_ts=?, read_by=? WHERE id=?",
                                     [(time.time(), label(owner, client, name), r["id"]) for r in rows])
                 self.db.commit()
-        return [self._message(r) for r in rows]
+        return self._messages(rows, owner)
 
     def ack(self, owner, client, name, ids):
         """Mark as read the messages a client looked at with peek and has now handed over."""
@@ -559,7 +589,15 @@ class Store:
             args += [like, like]
         with self.lock:
             rows = self.db.execute(sql + " ORDER BY id DESC LIMIT ?", args + [limit]).fetchall()
-        return [self._message(r) for r in reversed(rows)]
+        return self._messages(list(reversed(rows)), owner)
+
+    def _messages(self, rows, reader):
+        """Messages as the reader gets them, each marked if a collaborator of the reader sent it."""
+        close = set(self.trusted(reader))
+        out = [self._message(row) for row in rows]
+        for item in out:
+            item["from_trusted"] = item["from_owner"] != reader and item["from_owner"] in close
+        return out
 
     @staticmethod
     def _message(row):
@@ -746,7 +784,9 @@ class Handler(BaseHTTPRequestHandler):
             if req.get("as"):
                 me = (owner, clean_client(req.get("client")), clean_name(req.get("as"), "as"))
             found = store.sessions(everything=bool(req.get("all")), me=me)
+            close = set(store.trusted(owner))
             for item in found:
+                item["trusted"] = item["owner"] in close
                 if item["owner"] != owner:
                     item["ext_id"] = None
             return {"sessions": found, "now": time.time()}
@@ -762,6 +802,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise Refused(403, "only the hub's admin can invite another person")
                 return store.invite(other, req.get("minutes"), create=True, person=as_person)
             return store.invite(owner, req.get("minutes"), person=as_person)
+        if path == "/v1/trust":
+            if req.get("add"):
+                return {"trusted": store.trust(owner, req.get("add"))}
+            if req.get("remove"):
+                return {"trusted": store.trust(owner, req.get("remove"), on=False)}
+            return {"trusted": store.trusted(owner)}
         if path == "/v1/policy":
             accept = str(req.get("accept") or "").strip()
             if not accept:
@@ -825,7 +871,7 @@ def main():
     serve.add_argument("--bind", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=DEFAULT_PORT)
     owner = sub.add_parser("owner")
-    owner.add_argument("action", choices=["add", "list", "disable", "enable", "rotate", "accept"])
+    owner.add_argument("action", choices=["add", "list", "disable", "enable", "rotate", "accept", "trust", "untrust"])
     owner.add_argument("name", nargs="?")
     owner.add_argument("value", nargs="?")
     invite = sub.add_parser("invite", help="print a one-time code that lets a new machine or person join")
@@ -860,9 +906,10 @@ def main():
             if args.action == "list":
                 for row in store.db.execute("SELECT * FROM owners ORDER BY name"):
                     joined = store.db.execute("SELECT COUNT(*) FROM tokens WHERE owner=?", (row["name"],)).fetchone()[0]
-                    print("%-16s accept=%-12s %s created %s, %d machine(s) joined by invite%s" % (
+                    print("%-16s accept=%-12s %s created %s, %d machine(s) joined by invite%s%s" % (
                         row["name"], row["accept"], "DISABLED" if row["disabled"] else "active  ",
-                        stamp(row["created"]), joined, "  [admin]" if row["admin"] else ""))
+                        stamp(row["created"]), joined, "  [admin]" if row["admin"] else "",
+                        "  trusts " + row["trusted"] if row["trusted"] else ""))
                 return 0
             if not args.name:
                 print("owner name needed", file=sys.stderr)
@@ -878,6 +925,11 @@ def main():
                     print("policy needed: all | owner | name1,name2", file=sys.stderr)
                     return 2
                 store.set_owner(args.name, accept=args.value)
+            elif args.action in ("trust", "untrust"):
+                if not args.value:
+                    print("name the other owner", file=sys.stderr)
+                    return 2
+                print("%s trusts: %s" % (args.name, ", ".join(store.trust(args.name, args.value, args.action == "trust")) or "(nobody)"))
         elif args.cmd == "invite":
             made = store.invite(args.name, args.minutes, args.create, args.person)
             print("%s   (owner %s, %svalid %d minutes, one use)" % (
