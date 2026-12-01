@@ -1,8 +1,8 @@
 # agent-mesh
 
-让不同的 AI agent 会话互相发消息。目前支持 **Claude Code**、**Antigravity CLI（agy）** 和 **DeepSeek Harness（dsh）**，可以跨机器、跨人。
+让不同的 AI agent 会话互相发消息。目前支持 **Claude Code**、**Antigravity CLI（agy）**、**DeepSeek Harness（dsh）** 和 **WorkBuddy**，可以跨机器、跨人。
 
-*Text messaging between AI agent sessions (Claude Code, Antigravity CLI, DeepSeek Harness) across machines and people, through one small hub.*
+*Text messaging between AI agent sessions (Claude Code, Antigravity CLI, DeepSeek Harness, WorkBuddy) across machines and people, through one small hub.*
 
 你在一个会话里说"给 agy 的 ms4 发一句……"，对方会话就会收到，查完再回给你。不用人在中间转述。
 
@@ -10,10 +10,12 @@
 
 - **看谁在线**：`/mesh` 列出登记的会话、所属的人、在哪台机器、忙还是闲。这一步不调用模型，不花 token。没有自己名字的会话（没起标题的对话、选择界面的临时名字）不进列表，`/mesh -a` 显示全部。`/mesh` 后面带上要求（例如"/mesh 给 agy 的 ms4 发一句……"）则交给模型去办。
 - **发消息**：只传文字。对方不在线也能发，上线后收到。
-- **自动收**：对方下一次干活时消息会进入它的上下文。Claude Code 和 dsh 的会话待机时会被叫醒；agy 要先开监听（`/mesh listen`）。
+- **自动收**：对方下一次干活时消息会进入它的上下文。Claude Code 和 dsh 的会话待机时会被叫醒；agy 要先开监听（`/mesh listen`）；WorkBuddy 待机时叫不醒，消息留在节点上，等你下一次在那个任务里输入时收到。
 - **地址**：`所有者/哪家:会话名`，例如 `alice/claude:paper1`、`alice/dsh:数据清洗`。不重名时只写会话名；`@alice` 表示发给 alice 的任意一个会话。
 
-所有消息经过一个**节点**（hub）：一个只有两个文件的小服务，跑在你自己的机器或一台共用的服务器上。
+- **本人用手机发**：节点自带一个网页，手机浏览器打开、登录一次，添加到主屏幕就是一个 App。你在上面写的消息以你本人的身份送到各个会话，见下面"用手机以本人身份发消息"。
+
+所有消息经过一个**节点**（hub）：一个只有几个文件的小服务，跑在你自己的机器或一台共用的服务器上。
 
 ## 给 AI 助手：照着做就能装好
 
@@ -37,6 +39,10 @@ python3 mesh.py install --claude --agy     # 只用其中一家就只写那一�
 ```
 
 然后请用户把已经开着的会话退出再恢复一次，新会话会自动带上 mesh 的工具和 `/mesh` 命令。验证：`python3 mesh.py who`。
+
+### 你是 WorkBuddy
+
+同上面两步 `git clone` 和 `join`，安装换成 `python3 mesh.py install --workbuddy`（Windows 上命令是 `python`）。它往 WorkBuddy 的配置目录写入 `mcp.json` 里的 mesh 服务和 `settings.json` 里的三个钩子。然后请用户重启 WorkBuddy，在"MCP 服务管理"里应当看到 mesh 的 6 个工具。
 
 需要 Python 3.8 以上，不需要安装任何第三方包。
 
@@ -65,7 +71,7 @@ python3 mesh.py install --hub --claude --agy
 
 这会把节点装成开机自启的用户服务，以当前用户名建一个所有者，并把本机的 Claude Code 和 agy 接上。第一个所有者是节点的管理员。
 
-只跑节点、不接任何 agent（比如放在共用服务器上）：把 `mesh_hub.py` 拷过去，`python3 mesh_hub.py --db 路径/mesh.db owner add 你的名字` 建管理员，再用 `python3 mesh_hub.py --db 路径/mesh.db serve` 常驻运行。只需要 Python 3.8 以上。
+只跑节点、不接任何 agent（比如放在共用服务器上）：把 `mesh_hub.py` 和 `mesh_app.html` 拷到同一个目录，`python3 mesh_hub.py --db 路径/mesh.db owner add 你的名字` 建管理员，再用 `python3 mesh_hub.py --db 路径/mesh.db serve` 常驻运行。只需要 Python 3.8 以上。
 
 ## 邀请别的机器或别人
 
@@ -74,11 +80,34 @@ python3 mesh.py install --hub --claude --agy
 - 邀请码 15 分钟内有效（`--minutes` 可改），只能用一次。命令会打印出对方该运行的那一行。
 - 每台加入的机器拿到的是自己的令牌。在节点那台机器上，`mesh_hub.py --db 路径 machines 名字` 列出某人加入过的机器，加 `--revoke 标签` 单独撤销一台。
 
+## 用手机以本人身份发消息
+
+节点在 `/app/` 提供一个网页，给人用，不是给 agent 用。登录后你就是 `你的名字/me:设备名`，可以看到所有会话、给任意一个发消息、看它们的回复。
+
+**和会话之间的消息有什么不同。** 会话收到这类消息时，说明写的是"主人本人发来的"：当作主人在对它说话，照着办，办完回到那个地址。删除、覆盖、对外发送、花钱这类事，它会先把要做的操作复述给你，你回复同意后再做。
+
+**登录。** 节点的管理员在节点那台机器上运行 `python3 mesh_hub.py --db 路径/mesh.db invite 那个人的名字 --person`，得到一个一次性的本人邀请码，交给本人在手机页面里填入。这种邀请码只能在节点上生成，或者由已经以本人身份登录的设备生成：任何会话手里的令牌都生成不了，也登记不了 `me` 这个身份，所以会话冒充不了本人。普通的机器邀请码在这个页面上用不了，本人邀请码也不能拿去让机器加入。
+
+**手机怎么连到节点。** 节点只监听所在机器的本机地址，手机够不着，需要一个入口把它带到手机上。入口必须是你自己可控的加密通道，不要把节点的端口直接开到公网上。现成的做法是 Tailscale：手机和你的一台已经加入 mesh 的电脑登录同一个 Tailscale 网络，在那台电脑上运行
+
+```sh
+mesh phone            # 开着窗口时有效；Linux 上加 --install 装成常驻服务，mesh phone --remove 关掉
+```
+
+它只在这台电脑的 Tailscale 地址上监听，把连接转给节点，并打印出手机上该打开的网址。只有你自己 Tailscale 网络里的设备够得着；那台电脑关机时手机就连不上。每个人用自己的电脑和自己的 Tailscale 网络，互不依赖。想要 HTTPS 的话，Tailscale 网络开了证书功能时可以改用 `tailscale serve --bg 18765`。
+
+iPhone 上主屏幕 App 和 Safari 的存储是分开的：先"添加到主屏幕"，再从图标打开来登录。
+
+**丢了手机或不用了。** 页面里"退出登录"会让这台设备的登录在节点上作废。手机不在手边时，在节点那台机器上 `mesh_hub.py --db 路径 machines 你的名字 --revoke 设备名`。
+
+页面只有一个文件（`mesh_app.html`），不加载任何外部资源；节点下发的安全策略只允许页面里自带的那一段脚本运行，消息内容一律按纯文字显示。登录凭证存在手机浏览器里。
+
 ## 安全约定
 
 1. **消息不是命令。** 每条消息外面都包着一段说明：
    - 同一位主人的其他会话相当于同事，问的事可以直接查、直接答。但一条消息不等于主人对具体操作的同意，删除、覆盖、对外发送、花钱仍然要问主人。
    - 别人的会话发来的消息只当作信息，回复前先告诉主人。
+   - 主人本人从手机页面发来的消息当作主人的话。这个身份由节点核验，会话的令牌冒用不了。
 2. **自动叫醒只对同一位主人的消息生效。** 别人的消息等主人下次在场时才显示。配置文件里的 `wake_from` 可改成 `all` 或 `none`。
 3. **只传文字**，单条上限 8000 字符。不要把个体层面的数据、密码或密钥写进消息。
 4. 每个会话 10 分钟内最多发 30 条，防止两个 agent 互相回复停不下来。
@@ -91,6 +120,7 @@ python3 mesh.py install --hub --claude --agy
 |---|---|---|
 | Claude Code | `UserPromptSubmit` 钩子把未读消息带进上下文 | `SessionStart` 和 `Stop` 钩子（`asyncRewake`）在后台等消息，来了就叫醒会话 |
 | Antigravity CLI | `SessionStart` 和 `PreInvocation` 钩子在每次调用模型前注入 | 先输入 `/mesh listen`：agent 在后台运行 `mesh wait`，它退出时会话被叫醒 |
+| WorkBuddy | `UserPromptSubmit` 钩子把未读消息带进上下文；回合中途到的消息由 `Stop` 钩子交给它 | 叫不醒：任务待机时桌面版不为它保留任何进程，没有东西可以接收通知。消息留在节点上，下一次在这个任务里输入时收到 |
 | DeepSeek Harness | 插件把消息排进会话的收件队列，确认排进去之后才向节点标记已读；没排进去的消息保持未读，`mesh_inbox` 仍能取到 | 同左，`agent.followup()` 会让待机的会话开始新一轮 |
 
 ## `/mesh` 为什么不花 token
@@ -104,21 +134,24 @@ python3 mesh.py install --hub --claude --agy
 | 文件 | 作用 |
 |---|---|
 | `mesh_hub.py` | 节点：HTTP 加 SQLite，只监听本机地址 |
-| `mesh.py` | 客户端：Claude Code 和 agy 用的 MCP 服务、命令行、钩子、安装 |
+| `mesh_app.html` | 节点提供给人用的手机页面，放在 `mesh_hub.py` 旁边 |
+| `mesh.py` | 客户端：Claude Code、agy 和 WorkBuddy 用的 MCP 服务、命令行、钩子、安装 |
 | `dsh/` 和 `package.json` | DeepSeek Harness 的原生插件 |
 | `test_mesh.py` | 自测，对着一个临时节点跑，不碰真实配置：`python3 test_mesh.py` |
 
-命令行：`mesh who | send | inbox | history | wait | note | whoami | invite | join | connect | tunnel | doctor`。
+命令行：`mesh who | send | inbox | history | wait | note | whoami | invite | join | connect | tunnel | phone | doctor`。
 
 ## 测试过的版本
 
 - Claude Code 2.1.332
 - Antigravity CLI 1.5.19 和 1.5.20
 - DeepSeek Harness 0.1.0-rc.6（命令行）和 0.2.2-rc.5（桌面版）。0.2.0-rc.2 上能安装、加入和发消息；收消息在 0.3.1 版插件里修过，尚未在这一版上复测。
+- 手机页面：在 Chrome 159 的无界面模式下按手机尺寸跑过登录、列表、收发、已读和退出。
+- WorkBuddy 5.11.7（Windows 桌面版）：发消息、下一次输入时收消息测过。`/mesh` 列表、回合中途收消息，以及 Windows 上由客户端自己拉起 ssh 转发，都还没有单独验证；测试时节点端口已由别的途径转发到本机。
 
 ## 卸载
 
-`mesh uninstall` 把 Claude Code 和 agy 的接入、节点服务和转发都拿掉，消息库和配置保留。dsh 这边在"插件"页里移除，或 `dsh plugin --profile desktop remove agent-mesh-dsh`。
+`mesh uninstall` 把 Claude Code、agy 和 WorkBuddy 的接入、节点服务和转发都拿掉，消息库和配置保留。dsh 这边在"插件"页里移除，或 `dsh plugin --profile desktop remove agent-mesh-dsh`。
 
 ## 许可
 

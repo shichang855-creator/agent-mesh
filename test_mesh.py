@@ -290,6 +290,118 @@ try:
           first["id"] == again["id"] and again.get("duplicate") is True and other["id"] != first["id"]
           and [m["body"] for m in got] == ["只该存一次", "另一条"], (first, again, got))
 
+    hint = lambda prompt: json.dumps({"session_id": "wb-conv-1", "cwd": "/tmp", "prompt": prompt})
+    mesh("workbuddy:报销整理:wb-conv-1", "hook", "wb-start", stdin=hint(""), owner="bob")
+    code, out, err = mesh("workbuddy:报销整理:wb-conv-1", "hook", "wb-prompt", stdin=hint("/mesh"), owner="bob")
+    answer = json.loads(out)
+    check("WorkBuddy prompt hook answers a bare /mesh itself and stops the prompt",
+          answer["continue"] is False and "bob/workbuddy:报销整理" in answer["reason"] and "本会话" in answer["reason"], out)
+    mesh("claude:ms4:c2", "send", "workbuddy:报销整理", "给 WorkBuddy 的第一条", owner="bob")
+    code, out, err = mesh("workbuddy:报销整理:wb-conv-1", "hook", "wb-prompt", stdin=hint("继续"), owner="bob")
+    check("WorkBuddy prompt hook adds waiting mail to the context", code == 0 and "给 WorkBuddy 的第一条" in out, out + err)
+    code, out, err = mesh("workbuddy:报销整理:wb-conv-1", "hook", "wb-stop", stdin=hint(""), owner="bob")
+    check("WorkBuddy stop hook lets the turn end when nothing arrived", code == 0 and out == "", out + err)
+    mesh("claude:ms4:c2", "send", "workbuddy:报销整理", "回合中途到的", owner="bob")
+    code, out, err = mesh("workbuddy:报销整理:wb-conv-1", "hook", "wb-stop", stdin=hint(""), owner="bob")
+    check("WorkBuddy stop hook hands over mail that arrived during the turn (exit code 2)",
+          code == 2 and "回合中途到的" in out, "%s %s %s" % (code, out, err))
+
+    # ---- a person's own login, used by the /app page ----
+    import base64, hashlib, re, struct, urllib.error
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def call(path, payload, token=None):
+        """POST with a given token (or none); returns (status, reply)."""
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        req = urllib.request.Request("http://127.0.0.1:%d%s" % (PORT, path), data=json.dumps(payload).encode(), headers=headers)
+        try:
+            with direct.open(req, timeout=30) as res:
+                return res.status, json.load(res)
+        except urllib.error.HTTPError as err:
+            return err.code, json.load(err)
+
+    bob_token = json.load(open(CFG["bob"]))["token"]
+    status, got = call("/v1/invite", {"person": True}, bob_token)
+    check("a session's token cannot make a code for the person's own login", status == 403, got)
+    status, got = call("/v1/register", {"client": "me", "as": "手机"}, bob_token)
+    check("a session's token cannot register as the person", status == 403, got)
+    made = hub("invite", "bob", "--person").stdout
+    pcode = made.split()[0]
+    check("the hub's own command makes a person code", "person's own login" in made, made)
+    status, got = call("/v1/join", {"code": pcode, "label": "x"})
+    check("a person code is refused at the machine door and stays usable", status == 403 and "/app" in got["error"], got)
+    mcode = hub("invite", "bob").stdout.split()[0]
+    status, got = call("/v1/join", {"code": mcode, "label": "x", "person": True})
+    check("a machine code is refused at the person door", status == 403 and "--person" in got["error"], got)
+    status, got = call("/v1/join", {"code": pcode, "label": "手机", "person": True})
+    check("the person logs in with the code", status == 200 and got.get("person") is True and got.get("owner") == "bob", got)
+    ptoken = got["token"]
+    status, got = call("/v1/register", {"client": "claude", "as": "手机", "host": "iPhone"}, ptoken)
+    check("a person's login always speaks as owner/me:device, whatever client it names", got.get("label") == "bob/me:手机", got)
+    status, got = call("/v1/send", {"as": "手机", "to": "claude:acker", "body": "本人发的：查一下磁盘"}, ptoken)
+    check("the person sends to a session", status == 200 and got.get("to") == "bob/claude:acker", got)
+    asked = got["id"]
+    code, out, err = mesh("claude:acker:k1", "inbox", owner="bob")
+    check("the session is told the owner wrote it in person",
+          "主人本人发来的消息" in out and "bob/me:手机" in out and "查一下磁盘" in out and "同一位主人的其他会话" not in out, out + err)
+    mesh("claude:acker:k1", "send", "me:手机", "磁盘还剩 40%", "--reply", str(asked), owner="bob")
+    status, got = call("/v1/wait", {"as": "手机", "timeout": 1, "after": 0}, ptoken)
+    check("the person's device is woken by the reply", status == 200 and got.get("new") == 1, got)
+    status, box = call("/v1/inbox", {"as": "手机", "peek": True}, ptoken)
+    newest = box["messages"][-1]["id"]
+    began = time.time()
+    status, got = call("/v1/wait", {"as": "手机", "timeout": 1, "after": newest}, ptoken)
+    check("mail it has already looked at does not wake it again",
+          got.get("new") == 0 and got.get("unread") == 1 and time.time() - began > 0.8, got)
+    code, out, err = mesh("claude:acker:k1", "who", owner="bob")
+    check("the list marks the person's device", any("bob/me:手机" in line and "本人" in line for line in out.splitlines()), out)
+    status, got = call("/v1/invite", {"person": True}, ptoken)
+    check("a logged-in person can make a code for another of their devices", status == 200 and got.get("person") is True, got)
+    out = hub("machines", "bob").stdout
+    check("the hub lists the device as the person's own login", any("手机" in line and "person's own login" in line for line in out.splitlines()), out)
+    status, got = call("/v1/logout", {"as": "手机"}, ptoken)
+    status2, got2 = call("/v1/whoami", {}, ptoken)
+    check("logging out withdraws the device's token", got.get("withdrawn") == 1 and status2 == 401, (got, got2))
+
+    def fetch(path):
+        with direct.open("http://127.0.0.1:%d%s" % (PORT, path), timeout=20) as res:
+            return res.status, res.headers, res.read()
+    status, headers, body = fetch("/app")
+    policy = headers.get("Content-Security-Policy", "")
+    script = re.search(rb"<script>(.*?)</script>", body, re.S).group(1)
+    sheet = re.search(rb"<style>(.*?)</style>", body, re.S).group(1)
+    digest = lambda data: "'sha256-%s'" % base64.b64encode(hashlib.sha256(data).digest()).decode()
+    check("the page comes with a policy that lets only its own script and style sheet run",
+          status == 200 and "script-src %s;" % digest(script) in policy and "style-src %s;" % digest(sheet) in policy
+          and "connect-src 'self'" in policy and "unsafe" not in policy, policy)
+    status, headers, body = fetch("/app/icon-192.png")
+    check("the icon is a PNG of the size asked for",
+          body[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", body[16:24]) == (192, 192), body[:24])
+    status, headers, body = fetch("/app/manifest.webmanifest")
+    check("the manifest presents the page as an app", json.loads(body.decode())["display"] == "standalone", body)
+
+    door = subprocess.Popen([sys.executable, str(HERE / "mesh.py"), "phone", "--listen", "127.0.0.1", "--port", str(PORT + 1)],
+                            env=dict(os.environ, MESH_CONFIG=CFG["bob"], MESH_STATE=str(tmp / "state")),
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    try:
+        first = door.stdout.readline()
+        check("mesh phone says where the phone should go", "http://127.0.0.1:%d/app/" % (PORT + 1) in first, first)
+        with direct.open("http://127.0.0.1:%d/app/" % (PORT + 1), timeout=10) as res:
+            through = res.read()
+        req = urllib.request.Request("http://127.0.0.1:%d/v1/whoami" % (PORT + 1), data=b"{}",
+                                     headers={"Content-Type": "application/json", "Authorization": "Bearer " + bob_token})
+        with direct.open(req, timeout=10) as res:
+            seen = json.load(res)
+        check("the page and the hub's answers come through that door", b"<title>mesh</title>" in through and seen.get("owner") == "bob", seen)
+    finally:
+        door.terminate()
+    code = subprocess.run([sys.executable, str(HERE / "mesh.py"), "phone", "--listen", "0.0.0.0"],
+                          env=dict(os.environ, MESH_CONFIG=CFG["bob"], MESH_STATE=str(tmp / "state")),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    check("mesh phone refuses to listen on every network", code.returncode == 1 and "0.0.0.0" in code.stderr, code.stderr)
+
     import http.client
     conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
     conn.putrequest("POST", "/v1/whoami")

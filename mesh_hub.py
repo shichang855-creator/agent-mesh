@@ -5,11 +5,14 @@ One small HTTP+JSON service backed by SQLite. Python >= 3.8, standard library
 only, so it runs on the lab server as it is. It binds to 127.0.0.1 and is
 reached through SSH port forwarding; the bearer token says which owner a
 caller is, because every account on a shared server can reach localhost.
+It also serves a small web page, /app, with which a person logs in from a
+phone and writes to the sessions as themself (see mesh_app.html).
 
     mesh_hub.py serve                      run the hub
     mesh_hub.py owner add NAME             create an owner, print the token once
     mesh_hub.py owner list|disable|enable|rotate|accept ...
     mesh_hub.py invite NAME [--create]     one-time code that lets a new machine or person join
+    mesh_hub.py invite NAME --person       one-time code for that person's own login on the /app page
     mesh_hub.py machines NAME              machines that joined by invite; --revoke LABEL cuts one off
     mesh_hub.py sessions                   who is registered
     mesh_hub.py log [-n 50]                message audit trail
@@ -18,18 +21,21 @@ Messages are text only and are never deleted: the messages table is the audit
 log. A token is stored as its SHA-256, never in clear.
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
 import re
 import secrets
 import sqlite3
+import struct
 import sys
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_PORT = 18765
 DEFAULT_DB = os.path.expanduser("~/agent_mesh/mesh.db")
 ONLINE_SECS = 90          # a session is online if it was heard from this recently
@@ -38,6 +44,8 @@ INVITE_MINUTES = 15       # how long an invite code can be used
 INVITE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"    # no 0/O, 1/I/L
 JOIN_FAILS, JOIN_WINDOW = 20, 600    # wrong codes tolerated per window (s) before joining pauses
 MAX_BODY = 8000           # characters per message
+PERSON_CLIENT = "me"      # the client name of a person writing as themself; agents cannot take it
+APP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mesh_app.html")
 RATE_N, RATE_WINDOW = 30, 600   # at most N messages per sender session per window (s)
 
 # A name a client made up because the session has none of its own. Such a session can still
@@ -64,10 +72,11 @@ CREATE TABLE IF NOT EXISTS messages(
   body TEXT NOT NULL, reply_to INTEGER, read_ts REAL, read_by TEXT, ckey TEXT);
 CREATE INDEX IF NOT EXISTS messages_unread ON messages(to_owner, read_ts);
 CREATE TABLE IF NOT EXISTS tokens(
-  token_sha TEXT PRIMARY KEY, owner TEXT NOT NULL, label TEXT, created REAL NOT NULL);
+  token_sha TEXT PRIMARY KEY, owner TEXT NOT NULL, label TEXT, created REAL NOT NULL,
+  person INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS invites(
   code_sha TEXT PRIMARY KEY, owner TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL,
-  used REAL, used_by TEXT);
+  used REAL, used_by TEXT, person INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS events(ts REAL NOT NULL, owner TEXT, kind TEXT NOT NULL, detail TEXT);
 """
 
@@ -131,6 +140,10 @@ class Store:
             if "admin" not in have:          # the first owner of a hub administers it
                 self.db.execute("ALTER TABLE owners ADD COLUMN admin INTEGER NOT NULL DEFAULT 0")
                 self.db.execute("UPDATE owners SET admin=1 WHERE name=(SELECT name FROM owners ORDER BY created LIMIT 1)")
+            for table in ("tokens", "invites"):      # a person's own login, as opposed to a machine's
+                have = [row[1] for row in self.db.execute("PRAGMA table_info(%s)" % table)]
+                if "person" not in have:
+                    self.db.execute("ALTER TABLE %s ADD COLUMN person INTEGER NOT NULL DEFAULT 0" % table)
             self.db.commit()
         try:
             os.chmod(path, 0o600)
@@ -141,10 +154,11 @@ class Store:
     def owner_for(self, token):
         with self.lock:
             row = self.db.execute(
-                "SELECT name, disabled, accept, admin FROM owners WHERE token_sha=?", (sha(token),)).fetchone()
+                "SELECT name, disabled, accept, admin, 0 AS person FROM owners WHERE token_sha=?",
+                (sha(token),)).fetchone()
             if row is None:      # a token a machine got by joining with an invite code
                 row = self.db.execute(
-                    "SELECT o.name, o.disabled, o.accept, o.admin FROM tokens t JOIN owners o ON o.name=t.owner "
+                    "SELECT o.name, o.disabled, o.accept, o.admin, t.person FROM tokens t JOIN owners o ON o.name=t.owner "
                     "WHERE t.token_sha=?", (sha(token),)).fetchone()
         if row is None:
             return None
@@ -186,9 +200,10 @@ class Store:
     def _code_key(code):
         return sha(re.sub(r"[^A-Z0-9]", "", str(code).upper()))
 
-    def invite(self, owner, minutes=None, create=False):
+    def invite(self, owner, minutes=None, create=False, person=False):
         """A one-time code for this owner. Whoever presents it once, before it expires, gets a
-        token of their own for the owner; the code itself is stored only as a hash."""
+        token of their own for the owner; the code itself is stored only as a hash. A code made
+        with person=True gives a token that speaks as the owner in person, not as a session."""
         minutes = max(1, min(int(minutes or INVITE_MINUTES), 24 * 60))
         with self.lock:
             known = self.db.execute("SELECT disabled FROM owners WHERE name=?", (owner,)).fetchone()
@@ -203,20 +218,20 @@ class Store:
         now = time.time()
         with self.lock:
             self.db.execute("DELETE FROM invites WHERE expires<? OR used IS NOT NULL", (now - 86400,))
-            self.db.execute("INSERT INTO invites(code_sha, owner, created, expires) VALUES(?,?,?,?)",
-                            (self._code_key(code), owner, now, now + minutes * 60))
+            self.db.execute("INSERT INTO invites(code_sha, owner, created, expires, person) VALUES(?,?,?,?,?)",
+                            (self._code_key(code), owner, now, now + minutes * 60, 1 if person else 0))
             self.db.commit()
-        self.event(owner, "invite", "%d min" % minutes)
-        return {"code": code, "owner": owner, "minutes": minutes}
+        self.event(owner, "invite", "%d min%s" % (minutes, ", person" if person else ""))
+        return {"code": code, "owner": owner, "minutes": minutes, "person": bool(person)}
 
-    def join(self, code, label):
+    def join(self, code, label, person=False):
         now = time.time()
         with self.lock:
             fails = self.db.execute("SELECT COUNT(*) FROM events WHERE kind='join-fail' AND ts>?",
                                     (now - JOIN_WINDOW,)).fetchone()[0]
             if fails >= JOIN_FAILS:
                 raise Refused(429, "too many wrong invite codes; joining is paused for a few minutes")
-            row = self.db.execute("SELECT owner, expires, used FROM invites WHERE code_sha=?",
+            row = self.db.execute("SELECT owner, expires, used, person FROM invites WHERE code_sha=?",
                                   (self._code_key(code),)).fetchone()
             if row is None or row["used"] is not None or row["expires"] < now:
                 why = "unknown" if row is None else "used" if row["used"] is not None else "expired"
@@ -224,15 +239,26 @@ class Store:
                 self.db.commit()
                 raise Refused(403, "this invite code is %s; ask for a new one" % (
                     "not known" if row is None else "already used" if why == "used" else "expired"))
+            if bool(row["person"]) != bool(person):      # the wrong door; the code stays usable
+                raise Refused(403, "this code is for a person's own login: open the hub's /app page with it"
+                              if row["person"] else
+                              "this code lets a machine join; a person's own login needs one made with --person")
             token = secrets.token_urlsafe(32)
             label = re.sub(r"[\x00-\x1f\x7f]", " ", str(label or ""))[:80]
             self.db.execute("UPDATE invites SET used=?, used_by=? WHERE code_sha=?",
                             (now, label, self._code_key(code)))
-            self.db.execute("INSERT INTO tokens(token_sha, owner, label, created) VALUES(?,?,?,?)",
-                            (sha(token), row["owner"], label, now))
+            self.db.execute("INSERT INTO tokens(token_sha, owner, label, created, person) VALUES(?,?,?,?,?)",
+                            (sha(token), row["owner"], label, now, row["person"]))
             self.db.commit()
-        self.event(row["owner"], "join", label)
-        return {"owner": row["owner"], "token": token}
+        self.event(row["owner"], "join", label + (" (person)" if row["person"] else ""))
+        return {"owner": row["owner"], "token": token, "person": bool(row["person"])}
+
+    def leave(self, token):
+        """Withdraw the token a device joined with, when its user logs out there."""
+        with self.lock:
+            done = self.db.execute("DELETE FROM tokens WHERE token_sha=?", (sha(token),)).rowcount
+            self.db.commit()
+        return done
 
     def set_owner(self, name, **fields):
         with self.lock:
@@ -471,16 +497,28 @@ class Store:
                                   key).fetchone()[0]
         return {"unread": total, "unread_own": own}
 
-    def wait(self, owner, client, name, own_only=False, timeout=25):
-        """Block until this session has unread mail or the timeout passes (long polling)."""
+    def wait(self, owner, client, name, own_only=False, timeout=25, after=None):
+        """Block until this session has unread mail or the timeout passes (long polling). With
+        `after`, only mail newer than that message id counts: a reader that keeps mail unread
+        until its user has looked at it would otherwise be answered at once, every time."""
         timeout = max(0.0, min(float(timeout or 25), 25.0))
         deadline = time.time() + timeout
         want = "unread_own" if own_only else "unread"
+        try:
+            after = int(after) if after is not None else None
+        except (TypeError, ValueError):
+            after = None
         with self.arrived:
             while True:
                 counts = self.unread(owner, client, name)
+                fresh = counts[want]
+                if after is not None and fresh:
+                    fresh = self.db.execute(
+                        "SELECT COUNT(*) FROM messages WHERE id>? AND " + self._unread_where(own_only),
+                        (after, owner, client, name, owner, client, name)).fetchone()[0]
                 left = deadline - time.time()
-                if counts[want] > 0 or left <= 0:
+                if fresh > 0 or left <= 0:
+                    counts["new"] = fresh
                     return counts
                 self.arrived.wait(left)
 
@@ -528,9 +566,77 @@ class Store:
         return {"id": row["id"], "ts": row["ts"],
                 "from": label(row["from_owner"], row["from_client"], row["from_name"]),
                 "from_owner": row["from_owner"],
+                "from_person": row["from_client"] == PERSON_CLIENT,   # the owner in person, see route()
                 "to": label(row["to_owner"], row["to_client"], row["to_name"]),
                 "body": row["body"], "reply_to": row["reply_to"],
                 "read": row["read_ts"] is not None}
+
+
+_page = {}
+_icons = {}
+MANIFEST = {
+    "name": "mesh", "short_name": "mesh", "start_url": "/app/", "scope": "/app/", "display": "standalone",
+    "background_color": "#14171a", "theme_color": "#14171a",
+    "icons": [{"src": "/app/icon-%d.png" % n, "sizes": "%dx%d" % (n, n), "type": "image/png",
+               "purpose": "any maskable"} for n in (192, 512)],
+}
+WORKER = ('self.addEventListener("install", () => self.skipWaiting());\n'
+          'self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));\n'
+          'self.addEventListener("fetch", () => {});\n')
+
+
+def app_page():
+    """The page a person opens on a phone, and the Content-Security-Policy sent with it: only
+    the one script and the one style sheet in the file run, and the page talks to this hub only."""
+    mtime = os.stat(APP_FILE).st_mtime
+    if _page.get("mtime") != mtime:
+        with open(APP_FILE, encoding="utf-8") as fh:
+            html = fh.read().replace("\r\n", "\n")      # the browser hashes what it parsed, with plain newlines
+
+        def digest(tag):
+            found = re.search(r"<%s>(.*?)</%s>" % (tag, tag), html, re.S)
+            if not found:
+                return "'none'"
+            return "'sha256-%s'" % base64.b64encode(hashlib.sha256(found.group(1).encode()).digest()).decode()
+        _page.update(mtime=mtime, body=html.encode(), policy=(
+            "default-src 'none'; script-src %s; style-src %s; connect-src 'self'; img-src 'self' data:; "
+            "manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            % (digest("script"), digest("style"))))
+    return _page["body"], _page["policy"]
+
+
+def icon_png(size):
+    """The app icon, drawn here so the hub needs no image file: three linked dots on a square."""
+    if size not in _icons:
+        ground, ink = (0x14, 0x3d, 0x3a), (0xf4, 0xf1, 0xea)
+        dots = [(0.5, 0.29), (0.29, 0.67), (0.71, 0.67)]
+        links = [(dots[0], dots[1]), (dots[1], dots[2]), (dots[2], dots[0])]
+        edge = 1.5 / size
+
+        def cover(x, y):
+            near = min(((x - a) ** 2 + (y - b) ** 2) ** 0.5 - 0.085 for a, b in dots)
+            for (ax, ay), (bx, by) in links:
+                t = ((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / ((bx - ax) ** 2 + (by - ay) ** 2)
+                t = max(0.0, min(1.0, t))
+                near = min(near, ((x - ax - t * (bx - ax)) ** 2 + (y - ay - t * (by - ay)) ** 2) ** 0.5 - 0.02)
+            return max(0.0, min(1.0, 0.5 - near / edge))
+
+        rows = bytearray()
+        for j in range(size):
+            rows.append(0)
+            y = (j + 0.5) / size
+            if not 0.18 < y < 0.78:
+                rows.extend(bytes(ground) * size)
+                continue
+            for i in range(size):
+                k = cover((i + 0.5) / size, y)
+                rows.extend(int(round(g + (c - g) * k)) for g, c in zip(ground, ink))
+
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+        _icons[size] = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+                        + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b""))
+    return _icons[size]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -549,11 +655,41 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def serve(self, kind, data, **headers):
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for key, value in headers.items():
+            self.send_header(key.replace("_", "-"), value)
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
-        if self.path == "/health":
-            self.reply(200, {"ok": True, "service": "agent-mesh", "version": VERSION, "time": time.time()})
-        else:
-            self.reply(404, {"error": "not found"})
+        path = self.path.split("?", 1)[0]
+        icon = re.match(r"^/app/icon-(180|192|512)\.png$", path)
+        try:
+            if path == "/health":
+                self.reply(200, {"ok": True, "service": "agent-mesh", "version": VERSION, "time": time.time()})
+            elif path in ("/", "/app"):
+                self.send_response(302)
+                self.send_header("Location", "/app/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif path == "/app/":
+                body, policy = app_page()
+                self.serve("text/html; charset=utf-8", body, Content_Security_Policy=policy,
+                           Cache_Control="no-cache", Referrer_Policy="no-referrer")
+            elif path == "/app/manifest.webmanifest":
+                self.serve("application/manifest+json", json.dumps(MANIFEST).encode(), Cache_Control="no-cache")
+            elif path == "/app/sw.js":
+                self.serve("text/javascript; charset=utf-8", WORKER.encode(), Cache_Control="no-cache")
+            elif icon:
+                self.serve("image/png", icon_png(int(icon.group(1))), Cache_Control="max-age=86400")
+            else:
+                self.reply(404, {"error": "not found"})
+        except OSError:        # the page file is not next to the hub
+            self.reply(404, {"error": "mesh_app.html is not installed next to the hub"})
 
     def do_POST(self):
         store = self.server.store
@@ -572,10 +708,12 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(req, dict):
                 raise Refused(400, "body must be a JSON object")
             if self.path == "/v1/join":
-                self.reply(200, store.join(req.get("code"), req.get("label")))
+                self.reply(200, store.join(req.get("code"), req.get("label"), bool(req.get("person"))))
                 return
             auth = self.headers.get("Authorization") or ""
             who = store.owner_for(auth[7:].strip()) if auth.startswith("Bearer ") else None
+            if who is not None:
+                who["token"] = auth[7:].strip()
             if who is None:
                 store.event(None, "auth-fail", self.path)
                 raise Refused(401, "unknown token")
@@ -591,8 +729,18 @@ class Handler(BaseHTTPRequestHandler):
     def route(self, store, who, req):
         owner = who["name"]
         path = self.path
+        # A token from a person's own login always speaks as the client "me", and no other token
+        # can: that name on a message is the hub's word that the owner wrote it in person.
+        person = bool(who["person"])
+        if not person and str(req.get("client") or "").strip().lower() == PERSON_CLIENT:
+            raise Refused(403, "the client name %r is kept for a person's own login" % PERSON_CLIENT)
+        if person:
+            req["client"] = PERSON_CLIENT
         if path == "/v1/whoami":
-            return {"owner": owner, "accept": who["accept"], "admin": bool(who["admin"]), "version": VERSION}
+            return {"owner": owner, "accept": who["accept"], "admin": bool(who["admin"]), "person": person,
+                    "version": VERSION}
+        if path == "/v1/logout":
+            return {"withdrawn": store.leave(who["token"])}
         if path == "/v1/sessions":
             me = None
             if req.get("as"):
@@ -604,11 +752,16 @@ class Handler(BaseHTTPRequestHandler):
             return {"sessions": found, "now": time.time()}
         if path == "/v1/invite":
             other = str(req.get("owner") or "").strip()
+            as_person = bool(req.get("person"))
+            if as_person and not person:
+                # otherwise any session could give itself the owner's voice
+                raise Refused(403, "a code for a person's own login is made on the hub (mesh_hub.py invite NAME "
+                                   "--person) or from a device where that person is logged in")
             if other and other != owner:        # a code for another person: the hub's admin only
                 if not who["admin"]:
                     raise Refused(403, "only the hub's admin can invite another person")
-                return store.invite(other, req.get("minutes"), create=True)
-            return store.invite(owner, req.get("minutes"))
+                return store.invite(other, req.get("minutes"), create=True, person=as_person)
+            return store.invite(owner, req.get("minutes"), person=as_person)
         if path == "/v1/policy":
             accept = str(req.get("accept") or "").strip()
             if not accept:
@@ -636,7 +789,7 @@ class Handler(BaseHTTPRequestHandler):
                 store.heartbeat(owner, client, name)
             except Refused:
                 store.register(owner, client, name, {"ephemeral": True})
-            counts = store.wait(owner, client, name, bool(req.get("own_only")), req.get("timeout"))
+            counts = store.wait(owner, client, name, bool(req.get("own_only")), req.get("timeout"), req.get("after"))
             store.heartbeat(owner, client, name)
             return counts
         if path == "/v1/bye":
@@ -679,6 +832,8 @@ def main():
     invite.add_argument("name")
     invite.add_argument("--create", action="store_true", help="make the owner if it does not exist")
     invite.add_argument("--minutes", type=int, default=INVITE_MINUTES)
+    invite.add_argument("--person", action="store_true",
+                        help="a code for the person's own login on the /app page, not for a machine")
     machines = sub.add_parser("machines", help="machines that joined an owner by invite code")
     machines.add_argument("name")
     machines.add_argument("--revoke", metavar="LABEL", help="withdraw the token(s) of the machine with this label")
@@ -724,16 +879,19 @@ def main():
                     return 2
                 store.set_owner(args.name, accept=args.value)
         elif args.cmd == "invite":
-            made = store.invite(args.name, args.minutes, args.create)
-            print("%s   (owner %s, valid %d minutes, one use)" % (made["code"], made["owner"], made["minutes"]))
+            made = store.invite(args.name, args.minutes, args.create, args.person)
+            print("%s   (owner %s, %svalid %d minutes, one use)" % (
+                made["code"], made["owner"], "the person's own login, " if made["person"] else "", made["minutes"]))
         elif args.cmd == "machines":
             if args.revoke:
                 done = store.db.execute("DELETE FROM tokens WHERE owner=? AND label=?", (args.name, args.revoke)).rowcount
                 store.db.commit()
                 store.event(args.name, "revoke", args.revoke)
                 print("revoked %d token(s) of %s" % (done, args.revoke))
-            for row in store.db.execute("SELECT label, created FROM tokens WHERE owner=? ORDER BY created", (args.name,)):
-                print("%-30s joined %s" % (row["label"], stamp(row["created"])))
+            for row in store.db.execute("SELECT label, created, person FROM tokens WHERE owner=? ORDER BY created",
+                                        (args.name,)):
+                print("%-30s joined %s%s" % (row["label"], stamp(row["created"]),
+                                             "  [the person's own login]" if row["person"] else ""))
         elif args.cmd == "sessions":
             for item in store.sessions(everything=True):
                 print("%-7s %-34s %-18s %-6s last %s  %s" % (

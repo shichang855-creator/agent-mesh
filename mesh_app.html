@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f5f3ee" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#14171a" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="mesh">
+<link rel="manifest" href="/app/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/app/icon-180.png">
+<link rel="icon" href="/app/icon-192.png">
+<title>mesh</title>
+<style>
+:root {
+  --ground: #f5f3ee; --sheet: #ffffff; --ink: #1b1d1f; --soft: #666b70; --line: #d9d6ce;
+  --accent: #1c5d58; --on-accent: #ffffff; --tint: #e1eeec; --tint-line: #bcd8d4; --warn: #9a2d20;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #14171a; --sheet: #1c2024; --ink: #e9e7e2; --soft: #9aa0a6; --line: #2e3439;
+    --accent: #6fc7be; --on-accent: #10201f; --tint: #1b3431; --tint-line: #2b4f4a; --warn: #f0907f;
+  }
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--ground); color: var(--ink);
+  font: 16px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+#app { height: var(--tall, 100dvh); max-width: 640px; margin: 0 auto; display: flex; flex-direction: column; }
+button, input, textarea { font: inherit; color: inherit; border-radius: 0; -webkit-appearance: none; appearance: none; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.bar {
+  flex: none; display: flex; align-items: center; gap: 12px;
+  padding: env(safe-area-inset-top) 16px 0; min-height: calc(56px + env(safe-area-inset-top));
+  border-bottom: 1px solid var(--line);
+}
+.bar h1 { margin: 0; font-size: 17px; font-weight: 650; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar .title { flex: 1; min-width: 0; }
+.bar .grow { flex: 1; }
+.bar .sub { display: block; font-size: 12px; color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar .link { font-size: 13px; color: var(--warn); }
+.plain { background: none; border: 0; padding: 10px 0; color: var(--accent); white-space: nowrap; cursor: pointer; }
+
+.scroll { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
+.pad { padding-left: 16px; padding-right: 16px; }
+.group { margin: 0; padding: 20px 16px 8px; font-size: 13px; font-weight: 500; color: var(--soft); letter-spacing: .04em; }
+.list { border-top: 1px solid var(--line); }
+.row {
+  display: grid; grid-template-columns: 9px minmax(0, 1fr) auto; gap: 14px; align-items: center;
+  width: 100%; padding: 13px 16px; text-align: left; cursor: pointer;
+  background: var(--sheet); border: 0; border-bottom: 1px solid var(--line);
+}
+.mark { width: 9px; height: 9px; outline: 1px solid var(--soft); outline-offset: -1px; }
+.mark.on { background: var(--accent); outline: 0; }
+.who { min-width: 0; }
+.name { font-weight: 600; overflow-wrap: anywhere; }
+.tag { margin-left: 8px; padding: 1px 6px; font-size: 12px; background: var(--tint); color: var(--ink); white-space: nowrap; }
+.meta { display: block; margin-top: 2px; font-size: 13px; color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge {
+  min-width: 22px; height: 22px; padding: 0 6px; display: grid; place-items: center;
+  background: var(--accent); color: var(--on-accent); font-size: 13px; font-weight: 650;
+}
+.empty { margin: 0; padding: 48px 24px; text-align: center; color: var(--soft); }
+
+.thread { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.msg { max-width: 86%; align-self: flex-start; padding: 10px 12px; background: var(--sheet); border: 1px solid var(--line); }
+.msg.mine { align-self: flex-end; background: var(--tint); border-color: var(--tint-line); }
+.msg .body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg .foot { margin-top: 6px; font-size: 12px; color: var(--soft); }
+.composer {
+  flex: none; display: flex; align-items: flex-end; gap: 8px;
+  padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line);
+}
+.composer textarea {
+  flex: 1; min-width: 0; min-height: 44px; max-height: 38vh; padding: 9px 12px; resize: none;
+  background: var(--sheet); border: 1px solid var(--line); line-height: 1.5;
+}
+.primary {
+  min-height: 44px; padding: 0 18px; border: 0; cursor: pointer;
+  background: var(--accent); color: var(--on-accent); font-weight: 650;
+}
+.primary:disabled { opacity: .55; }
+
+.door { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 20px; padding: 32px 24px calc(32px + env(safe-area-inset-bottom)); }
+.door h1 { margin: 0; font-size: 34px; font-weight: 700; letter-spacing: -.01em; }
+.door p { margin: 0; color: var(--soft); }
+.door form { display: flex; flex-direction: column; gap: 20px; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.field span { font-size: 13px; color: var(--soft); }
+.field input { width: 100%; min-height: 48px; padding: 0 12px; background: var(--sheet); border: 1px solid var(--line); }
+.field input.code { font-size: 20px; letter-spacing: .08em; text-transform: uppercase; }
+.door .primary { min-height: 48px; }
+.oops { color: var(--warn); min-height: 1.5em; }
+
+.facts { margin: 4px 0 0; }
+.facts div { display: flex; justify-content: space-between; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.facts dt { color: var(--soft); white-space: nowrap; }
+.facts dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.hint { margin: 20px 0 0; font-size: 14px; color: var(--soft); }
+.leave { margin-top: 20px; width: 100%; min-height: 48px; background: none; border: 1px solid var(--warn); color: var(--warn); cursor: pointer; }
+
+.toast {
+  position: fixed; left: 50%; top: calc(64px + env(safe-area-inset-top)); transform: translateX(-50%);
+  max-width: min(560px, calc(100vw - 32px)); padding: 10px 14px; z-index: 5;
+  background: var(--ink); color: var(--ground); font-size: 14px; box-shadow: 0 6px 24px rgba(0, 0, 0, .25);
+}
+.toast[hidden] { display: none; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="toast" class="toast" role="status" hidden></div>
+<noscript>这个页面需要开启 JavaScript。</noscript>
+<script>
+"use strict";
+(function () {
+  const root = document.getElementById("app");
+  const toast = document.getElementById("toast");
+  const KEY = "mesh.auth";
+  let auth = recall();        // {token, owner, name}: this device's login, kept in the browser
+  let me = "";                // this device's address on the hub, known once registered
+  let sessions = [];          // everyone else's rows from the hub
+  let unread = [];            // mail looked at but not opened yet; the hub still counts it unread
+  let lastId = 0;             // newest message id seen, so the long poll only wakes for newer mail
+  let view = { screen: "", peer: "" };
+  let thread = [];
+  let linked = true;
+  let watcher = null;
+  let parts = {};             // the pieces of the current screen that update() refills
+  let draftKey = "";          // one id per message being sent, so a retry is not a second copy
+
+  // ---- small helpers ----------------------------------------------------------------------
+  function recall() {
+    try { return JSON.parse(localStorage.getItem(KEY) || "null"); } catch (err) { return null; }
+  }
+  function keep(value) {
+    try { value ? localStorage.setItem(KEY, JSON.stringify(value)) : localStorage.removeItem(KEY); } catch (err) { /* private mode */ }
+  }
+  function h(tag, props, ...kids) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(props || {})) {
+      if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+      else if (key === "text") node.textContent = value;
+      else if (value !== false && value != null) node.setAttribute(key, value === true ? "" : value);
+    }
+    for (const kid of kids.flat()) if (kid) node.append(kid);
+    return node;
+  }
+  function parse(label) {      // owner/client:name
+    const cut = label.indexOf("/"), rest = label.slice(cut + 1), dot = rest.indexOf(":");
+    return { owner: label.slice(0, Math.max(cut, 0)), client: dot < 0 ? "" : rest.slice(0, dot), name: dot < 0 ? rest : rest.slice(dot + 1) };
+  }
+  function ago(secs) {
+    if (secs == null) return "";
+    if (secs < 90) return "刚刚";
+    if (secs < 3600) return Math.round(secs / 60) + " 分钟前";
+    if (secs < 86400) return Math.round(secs / 3600) + " 小时前";
+    return Math.round(secs / 86400) + " 天前";
+  }
+  function clock(ts) {
+    const when = new Date(ts * 1000), two = (n) => String(n).padStart(2, "0");
+    const time = two(when.getHours()) + ":" + two(when.getMinutes());
+    return when.toDateString() === new Date().toDateString() ? time : two(when.getMonth() + 1) + "-" + two(when.getDate()) + " " + time;
+  }
+  function device() {
+    const ua = navigator.userAgent;
+    return /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android"
+      : /Macintosh/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : "浏览器";
+  }
+  function stateWord(state) {
+    return { busy: "忙", idle: "闲", waiting: "等输入" }[state] || state || "";
+  }
+  function newKey() {
+    const raw = window.crypto && crypto.randomUUID ? crypto.randomUUID() : Date.now() + "-" + Math.random().toString(16).slice(2);
+    return raw.replace(/[^A-Za-z0-9_-]/g, "");
+  }
+  function sleep(ms) { return new Promise((done) => setTimeout(done, ms)); }
+  function say(err) {
+    const text = String((err && err.message) || err);
+    if (err && err.name === "TypeError") return "连不上节点，检查网络后再试";
+    if (/invite code is (not known|already used|expired)/.test(text)) return "邀请码不对、已用过或已过期，请要一个新的";
+    if (/lets a machine join/.test(text)) return "这个邀请码是给机器用的。本人登录要用带 --person 生成的邀请码";
+    if (/too many wrong invite codes/.test(text)) return "输错次数太多，过几分钟再试";
+    if (/sent \d+ messages in the last/.test(text)) return "发得太快了，过几分钟再发";
+    if (/does not accept messages/.test(text)) return "对方不接收你的消息";
+    if (/message is \d+ characters/.test(text)) return "消息太长，最多 8000 字";
+    if (/no session matches/.test(text)) return "找不到这个会话，可能已改名";
+    return text;
+  }
+  let toastTimer = 0;
+  function tell(text) {
+    toast.textContent = text;
+    toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toast.hidden = true; }, 4500);
+  }
+  function report(err) {
+    if (err && err.name === "AbortError") return;
+    if (err && err.status === 401) return forget("登录已失效，请用新的邀请码重新登录");
+    tell(say(err));
+  }
+
+  // ---- the hub ----------------------------------------------------------------------------
+  async function api(path, body, signal, parting) {
+    const headers = { "Content-Type": "application/json" };
+    if (auth) headers.Authorization = "Bearer " + auth.token;
+    const res = await fetch(path, {
+      method: "POST", headers, cache: "no-store", signal: signal || undefined, keepalive: !!parting,
+      body: JSON.stringify(Object.assign(auth ? { as: auth.name } : {}, body || {})),
+    });
+    let data = {};
+    try { data = await res.json(); } catch (err) { /* not JSON: the status says enough */ }
+    if (!res.ok) {
+      const failure = new Error(data.error || "节点返回 " + res.status);
+      failure.status = res.status;
+      throw failure;
+    }
+    return data;
+  }
+  async function refresh() {
+    const [list, box] = await Promise.all([api("/v1/sessions", {}), api("/v1/inbox", { peek: true, limit: 100 })]);
+    sessions = list.sessions.filter((s) => s.label !== me);
+    unread = box.messages;
+    for (const m of unread) lastId = Math.max(lastId, m.id);
+  }
+  async function loadThread() {
+    const peer = view.peer;
+    const got = await api("/v1/history", { with: peer, limit: 100 });
+    if (view.peer !== peer) return;
+    thread = got.messages.filter((m) => m.from === peer || (m.from === me && m.to === peer));
+    for (const m of thread) lastId = Math.max(lastId, m.id);
+    const opened = unread.filter((m) => m.from === peer).map((m) => m.id);
+    if (opened.length) {         // the user is looking at them now: only now are they read
+      await api("/v1/ack", { ids: opened });
+      unread = unread.filter((m) => m.from !== peer);
+    }
+  }
+  async function begin() {
+    const reg = await api("/v1/register", { host: device(), ephemeral: 0 });
+    me = reg.label;
+    if (parse(me).name !== auth.name) { auth.name = parse(me).name; keep(auth); }
+    await refresh();
+    if (view.screen === "chat") await loadThread();
+    linked = true;
+    update();
+    watch();
+  }
+  function stopWatching() {
+    if (watcher) watcher.abort();
+    watcher = null;
+  }
+  async function watch() {
+    stopWatching();
+    const mine = watcher = new AbortController();
+    let pause = 1000;
+    while (!mine.signal.aborted) {
+      try {
+        await api("/v1/wait", { timeout: 25, after: lastId }, mine.signal);
+        if (mine.signal.aborted) return;
+        await refresh();
+        if (view.screen === "chat") await loadThread();
+        linked = true;
+        pause = 1000;
+        update();
+      } catch (err) {
+        if (mine.signal.aborted) return;
+        if (err.status === 401) return report(err);
+        linked = false;
+        update();
+        await sleep(pause);
+        pause = Math.min(pause * 2, 30000);
+      }
+    }
+  }
+  function forget(note) {
+    stopWatching();
+    auth = null;
+    me = "";
+    sessions = [];
+    unread = [];
+    thread = [];
+    lastId = 0;
+    keep(null);
+    showDoor(note);
+  }
+
+  // ---- screens ----------------------------------------------------------------------------
+  function showDoor(note) {
+    view = { screen: "door", peer: "" };
+    parts = {};
+    const code = h("input", { class: "code", type: "text", name: "code", autocomplete: "off", autocapitalize: "characters",
+      autocorrect: "off", spellcheck: "false", placeholder: "XXXX-XXXX-XXXX", maxlength: "20", required: true });
+    const name = h("input", { type: "text", name: "device", value: "手机", maxlength: "20", autocomplete: "off", required: true });
+    const oops = h("p", { class: "oops", role: "alert", text: note || "" });
+    const go = h("button", { class: "primary", type: "submit", text: "登录" });
+    async function enter(event) {
+      if (event) event.preventDefault();
+      if (go.disabled) return;
+      go.disabled = true;
+      oops.textContent = "";
+      try {
+        const label = name.value.trim() || "手机";
+        const got = await api("/v1/join", { code: code.value, label: label, person: true });
+        auth = { token: got.token, owner: got.owner, name: label };
+        keep(auth);
+        showList();
+        await begin();
+      } catch (err) {
+        if (auth) return report(err);
+        oops.textContent = say(err);
+        go.disabled = false;
+      }
+    }
+    parts.enter = (value, label) => { code.value = value; if (label) name.value = label; return enter(); };
+    root.replaceChildren(h("div", { class: "door" },
+      h("h1", { text: "mesh" }),
+      h("p", { text: "用邀请码登录一次。之后你在这里写的消息，以你本人的身份送到你的各个会话。" }),
+      h("form", { onsubmit: enter },
+        h("label", { class: "field" }, h("span", { text: "邀请码" }), code),
+        h("label", { class: "field" }, h("span", { text: "这台设备叫什么" }), name),
+        go),
+      oops));
+  }
+
+  function showList() {
+    view = { screen: "list", peer: "" };
+    parts = { link: h("span", { class: "link" }), rows: h("div", {}) };
+    root.replaceChildren(
+      h("header", { class: "bar" }, h("h1", { class: "grow", text: "mesh" }), parts.link,
+        h("button", { class: "plain", type: "button", onclick: () => step("account"), text: auth.owner + " 本人" })),
+      h("div", { class: "scroll" }, parts.rows));
+    update();
+  }
+  function drawRows() {
+    const known = new Set(sessions.map((s) => s.label));
+    const strays = [...new Set(unread.map((m) => m.from))].filter((label) => !known.has(label))
+      .map((label) => ({ label: label, owner: parse(label).owner, online: false, stray: true }));
+    const all = sessions.concat(strays).map((s) => Object.assign({}, s, { waiting: unread.filter((m) => m.from === s.label).length }));
+    all.sort((a, b) => (b.waiting > 0) - (a.waiting > 0) || b.online - a.online || (a.idle_secs || 0) - (b.idle_secs || 0));
+    const own = all.filter((s) => s.owner === auth.owner), others = all.filter((s) => s.owner !== auth.owner);
+    const out = [];
+    if (!all.length) out.push(h("p", { class: "empty", text: "还没有别的会话登记。电脑上的会话接入后会出现在这里。" }));
+    if (own.length) out.push(h("h2", { class: "group", text: "我的会话" }), h("div", { class: "list" }, own.map(row)));
+    if (others.length) out.push(h("h2", { class: "group", text: "其他人的会话" }), h("div", { class: "list" }, others.map(row)));
+    parts.rows.replaceChildren(...out);
+  }
+  function row(s) {
+    const p = parse(s.label);
+    const seen = s.online ? "在线" : s.stray ? "" : "离线，" + ago(s.idle_secs);
+    const meta = [s.owner !== auth.owner ? p.owner : "", s.host, s.online ? stateWord(s.state) : "", seen].filter(Boolean).join(" · ");
+    return h("button", { class: "row", type: "button", onclick: () => step("chat", s.label) },
+      h("span", { class: s.online ? "mark on" : "mark" }),
+      h("span", { class: "who" }, h("span", { class: "name", text: p.name }), h("span", { class: "tag", text: p.client }),
+        h("span", { class: "meta", text: meta })),
+      s.waiting ? h("span", { class: "badge", text: String(s.waiting) }) : null);
+  }
+
+  function showChat(peer) {
+    view = { screen: "chat", peer: peer };
+    thread = [];
+    draftKey = "";
+    const p = parse(peer);
+    parts = {
+      link: h("span", { class: "link" }), status: h("span", { class: "sub" }), thread: h("div", { class: "thread" }),
+      input: h("textarea", { rows: "1", placeholder: "写给 " + p.name, "aria-label": "消息" }),
+      send: h("button", { class: "primary", type: "submit", text: "发送" }),
+    };
+    parts.input.addEventListener("input", grow);
+    parts.input.addEventListener("keydown", (event) => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) sendNow(event); });
+    root.replaceChildren(
+      h("header", { class: "bar" }, h("button", { class: "plain", type: "button", onclick: () => history.back(), text: "‹ 返回" }),
+        h("div", { class: "title" }, h("h1", { text: p.name }), parts.status), parts.link),
+      parts.thread,
+      h("form", { class: "composer", onsubmit: sendNow }, parts.input, parts.send));
+    update();
+    loadThread().then(() => update(true)).catch(report);
+  }
+  function grow() {
+    const box = parts.input;
+    box.style.height = "auto";
+    box.style.height = Math.min(box.scrollHeight + 2, window.innerHeight * 0.38) + "px";
+  }
+  function drawThread(jump) {
+    const box = parts.thread;
+    const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    const s = sessions.find((x) => x.label === view.peer);
+    const p = parse(view.peer);
+    parts.status.textContent = [p.owner !== auth.owner ? p.owner : "", p.client, s && s.host,
+      s ? (s.online ? "在线" : "离线，" + ago(s.idle_secs)) : ""].filter(Boolean).join(" · ");
+    const kids = thread.map((m) => {
+      const mine = m.from === me;
+      const foot = [clock(m.ts), "#" + m.id, mine ? (m.read ? "对方已收到" : "对方还没收") : ""].filter(Boolean).join(" · ");
+      return h("div", { class: mine ? "msg mine" : "msg" }, h("div", { class: "body", text: m.body }), h("div", { class: "foot", text: foot }));
+    });
+    if (!kids.length) kids.push(h("p", { class: "empty", text: "还没有消息。对方不在线也能发，它上线后收到。" }));
+    box.replaceChildren(...kids);
+    if (jump || atEnd) box.scrollTop = box.scrollHeight;
+  }
+  async function sendNow(event) {
+    event.preventDefault();
+    const text = parts.input.value.trim();
+    if (!text || parts.send.disabled) return;
+    const sent = parts;
+    sent.send.disabled = true;
+    try {
+      draftKey = draftKey || newKey();
+      const last = thread[thread.length - 1];
+      const body = { to: view.peer, body: text, key: draftKey };
+      if (last && last.from === view.peer) body.reply_to = last.id;
+      await api("/v1/send", body);
+      draftKey = "";
+      sent.input.value = "";
+      if (parts === sent) grow();
+      await loadThread();
+      update(true);
+    } catch (err) {
+      report(err);
+    } finally {
+      sent.send.disabled = false;
+    }
+  }
+
+  function showAccount() {
+    view = { screen: "account", peer: "" };
+    parts = {};
+    const fact = (name, value) => h("div", {}, h("dt", { text: name }), h("dd", { text: value }));
+    root.replaceChildren(
+      h("header", { class: "bar" }, h("button", { class: "plain", type: "button", onclick: () => history.back(), text: "‹ 返回" }),
+        h("h1", { text: "账号" })),
+      h("div", { class: "scroll pad" },
+        h("dl", { class: "facts" }, fact("身份", auth.owner + " 本人"), fact("这台设备", auth.name), fact("地址", me || "—"), fact("经由", location.host)),
+        h("p", { class: "hint", text: "你在这里发出的消息，各个会话会当作你本人说的话。别的会话要找你时，发到上面这个地址。" }),
+        h("button", { class: "leave", type: "button", onclick: leave, text: "退出登录" }),
+        h("p", { class: "hint", text: "退出后，这台设备的登录在节点上作废，再登录需要新的邀请码。" })));
+  }
+  async function leave() {
+    stopWatching();
+    try { await api("/v1/bye", {}); await api("/v1/logout", {}); } catch (err) { /* the token is dropped here either way */ }
+    forget("");
+  }
+
+  function update(jump) {
+    if (parts.link) parts.link.textContent = linked ? "" : "未连接";
+    if (view.screen === "list") drawRows();
+    if (view.screen === "chat") drawThread(jump);
+  }
+  // The list is the home screen; a chat or the account page is one step in, so the phone's
+  // own back button or swipe returns to the list.
+  function step(screen, peer) {
+    history.pushState({ screen: screen }, "");
+    if (screen === "chat") showChat(peer); else showAccount();
+  }
+  window.addEventListener("popstate", () => { if (auth) showList(); });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!auth) return;
+    if (document.hidden) {
+      stopWatching();
+      api("/v1/bye", {}, null, true).catch(() => {});
+    } else {
+      begin().catch(report);
+    }
+  });
+  if (window.visualViewport) {      // keep the composer above the on-screen keyboard
+    const fit = () => { document.documentElement.style.setProperty("--tall", visualViewport.height + "px"); window.scrollTo(0, 0); };
+    visualViewport.addEventListener("resize", fit);
+    fit();
+  }
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("/app/sw.js").catch(() => {});
+
+  // ---- start ------------------------------------------------------------------------------
+  const asked = new URLSearchParams(location.hash.slice(1));     // /app/#code=XXXX-XXXX-XXXX&name=手机 logs in directly
+  if (location.hash) history.replaceState(null, "", location.pathname);
+  if (auth) {
+    showList();
+    begin().catch(report);
+  } else {
+    showDoor("");
+    if (asked.get("code")) parts.enter(asked.get("code"), asked.get("name"));
+  }
+})();
+</script>
+</body>
+</html>
