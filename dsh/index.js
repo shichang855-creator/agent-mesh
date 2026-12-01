@@ -204,8 +204,10 @@ function roster(sessions, me, owner) {
 	return sessions.map((s) => {
 		const mine = s.owner === owner && s.client === me.client && s.name === me.as;
 		const seen = s.online ? "在线" : `离线，${age(Date.now() / 1e3 - s.idle_secs)}`;
-		return `${s.online ? "●" : "○"} ${s.label.padEnd(width)}  ${(s.host || "").padEnd(12)} ${(s.state || "").padEnd(5)} ${seen}${mine ? "  ← 本会话" : ""}${s.note ? `  ｜${s.note}` : ""}`;
-	}).join("\n");
+		const marks = `${s.trusted ? "  合作者" : ""}${s.owner === owner && s.public ? "  公开" : ""}`;
+		return `${s.online ? "●" : "○"} ${s.label.padEnd(width)}  ${(s.host || "").padEnd(12)} ${(s.state || "").padEnd(5)} ${seen}${marks}${mine ? "  ← 本会话" : ""}${s.note ? `  ｜${s.note}` : ""}`;
+	}).join("\n") + (sessions.some((s) => s.owner === owner && s.public !== void 0) && !sessions.some((s) => s.owner === owner && s.public)
+		? "\n（你的会话现在只有你自己看得到；要让别人在列表里看到这个会话，输入 /mesh show）" : "");
 }
 
 function pause(ms, signal) {
@@ -357,13 +359,21 @@ export function apply(ctx, config) {
 
 	ctx.commands.register({
 		name: "mesh",
-		description: "List the sessions on the agent mesh and who is online; /mesh join CODE [SSH-HOST] joins with an invite code",
+		description: "List the sessions on the agent mesh and who is online; /mesh show or /mesh hide puts this session on or off other people's lists; /mesh join CODE [SSH-HOST] joins with an invite code",
 		handler: async ({ agent, rawInput, signal }) => {
 			try {
 				const asked = String(rawInput ?? "").trim().match(/^join\s+(\S+)(?:\s+(\S+))?$/i);
 				if (asked) return { kind: "success", text: await joinMesh(asked[1], void 0, asked[2], signal) };
 				const me = identify(ctx, agent, client);
 				await present(me, { signal });
+				const seen = String(rawInput ?? "").trim().match(/^(show|hide)(\s+(all|default))?$/i);
+				if (seen) {
+					// who else sees this session; sessions are private until shown
+					const show = seen[1].toLowerCase() === "show";
+					const done = await scoped(me, "/v1/visibility", seen[2] ? { default: show } : { session: me.as, show }, { signal });
+					const open = done.sessions.filter((s) => s.public).map((s) => s.label);
+					return { kind: "success", text: `${seen[2] ? "你的会话今后默认" : "这个会话"}${show ? "对别人公开" : "只有你自己看得到"}。现在公开的会话：${open.join("、") || "（没有）"}` };
+				}
 				const got = await scoped(me, "/v1/sessions", {}, { signal });
 				return { kind: "success", text: roster(got.sessions, me, owner()) };
 			} catch (error) {

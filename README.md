@@ -8,7 +8,7 @@
 
 ## 它做什么
 
-- **看谁在线**：`/mesh` 列出登记的会话、所属的人、在哪台机器、忙还是闲。这一步不调用模型，不花 token。没有自己名字的会话（没起标题的对话、选择界面的临时名字）不进列表，`/mesh -a` 显示全部。`/mesh` 后面带上要求（例如"/mesh 给 agy 的 ms4 发一句……"）则交给模型去办。
+- **看谁在线**：`/mesh` 列出登记的会话、所属的人、在哪台机器、忙还是闲。这一步不调用模型，不花 token。没有自己名字的会话（没起标题的对话、选择界面的临时名字）不进列表，`/mesh -a` 显示全部。你的会话默认只有你自己看得到，见下面"谁能看到你的会话"。`/mesh` 后面带上要求（例如"/mesh 给 agy 的 ms4 发一句……"）则交给模型去办。
 - **发消息**：只传文字。对方不在线也能发，上线后收到。
 - **自动收**：对方下一次干活时消息会进入它的上下文。Claude Code 和 dsh 的会话待机时会被叫醒；agy 要先开监听（`/mesh listen`）；WorkBuddy 待机时叫不醒，消息留在节点上，等你下一次在那个任务里输入时收到。
 - **地址**：`所有者/哪家:会话名`，例如 `alice/claude:paper1`、`alice/dsh:数据清洗`。不重名时只写会话名；`@alice` 表示发给 alice 的任意一个会话。
@@ -103,6 +103,21 @@ iPhone 上主屏幕 App 和 Safari 的存储是分开的：先"添加到主屏�
 
 页面只有一个文件（`mesh_app.html`），不加载任何外部资源；节点下发的安全策略只允许页面里自带的那一段脚本运行，消息内容一律按纯文字显示。登录凭证存在手机浏览器里。
 
+## 谁能看到你的会话
+
+会话默认**只有你自己看得到**。别人的列表里没有它，用不完整的名字也找不到它。要让别人看到，由你自己打开：
+
+```sh
+mesh show                  # 在某个会话里运行：公开这个会话
+mesh show claude:paper1    # 在别处运行：公开指定的会话
+mesh hide                  # 收回
+mesh show --default        # 你的全部会话默认公开；mesh hide --default 改回默认不公开
+```
+
+dsh 里对应的是 `/mesh show` 和 `/mesh hide`（后面加 `all` 是改默认）。单个会话设过的优先于默认，`mesh show 名字 --follow` 让它重新跟随默认。
+
+不公开的会话照样能给别人发消息，对方按消息上的完整地址回复就能送达。公开的会话，别人能看到的是：名字、哪家的工具、机器名、忙闲和是否在线、你写的备注。工作目录和模型名不给别人。消息内容始终只有收发双方能看。
+
 ## 安全约定
 
 1. **消息不是命令。** 每条消息外面都包着一段说明：
@@ -141,7 +156,7 @@ iPhone 上主屏幕 App 和 Safari 的存储是分开的：先"添加到主屏�
 | `dsh/` 和 `package.json` | DeepSeek Harness 的原生插件 |
 | `test_mesh.py` | 自测，对着一个临时节点跑，不碰真实配置：`python3 test_mesh.py` |
 
-命令行：`mesh who | send | inbox | history | wait | note | whoami | invite | join | trust | connect | tunnel | phone | doctor`。
+命令行：`mesh who | send | inbox | history | wait | note | whoami | show | hide | invite | join | trust | connect | tunnel | phone | doctor`。
 
 ## 测试过的版本
 

@@ -36,7 +36,7 @@ import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 DEFAULT_PORT = 18765
 DEFAULT_DB = os.path.expanduser("~/agent_mesh/mesh.db")
 ONLINE_SECS = 90          # a session is online if it was heard from this recently
@@ -59,12 +59,13 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS owners(
   name TEXT PRIMARY KEY, token_sha TEXT UNIQUE NOT NULL,
   accept TEXT NOT NULL DEFAULT 'all', disabled INTEGER NOT NULL DEFAULT 0,
-  created REAL NOT NULL, admin INTEGER NOT NULL DEFAULT 0, trusted TEXT NOT NULL DEFAULT '');
+  created REAL NOT NULL, admin INTEGER NOT NULL DEFAULT 0, trusted TEXT NOT NULL DEFAULT '',
+  show_default INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sessions(
   owner TEXT NOT NULL, client TEXT NOT NULL, name TEXT NOT NULL, ext_id TEXT,
   host TEXT, model TEXT, cwd TEXT, note TEXT, state TEXT,
   first_seen REAL NOT NULL, last_seen REAL NOT NULL, gone INTEGER NOT NULL DEFAULT 0,
-  ephemeral INTEGER NOT NULL DEFAULT 0,
+  ephemeral INTEGER NOT NULL DEFAULT 0, shown INTEGER,
   PRIMARY KEY(owner, client, name));
 CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,
@@ -144,6 +145,11 @@ class Store:
             have = [row[1] for row in self.db.execute("PRAGMA table_info(owners)")]
             if "trusted" not in have:        # other owners whose messages may wake this owner's sessions
                 self.db.execute("ALTER TABLE owners ADD COLUMN trusted TEXT NOT NULL DEFAULT ''")
+            if "show_default" not in [row[1] for row in self.db.execute("PRAGMA table_info(owners)")]:
+                # who else sees an owner's sessions: nobody unless the owner says so, per session or for all
+                self.db.execute("ALTER TABLE owners ADD COLUMN show_default INTEGER NOT NULL DEFAULT 0")
+            if "shown" not in [row[1] for row in self.db.execute("PRAGMA table_info(sessions)")]:
+                self.db.execute("ALTER TABLE sessions ADD COLUMN shown INTEGER")     # NULL: follow the owner's default
             for table in ("tokens", "invites"):      # a person's own login, as opposed to a machine's
                 have = [row[1] for row in self.db.execute("PRAGMA table_info(%s)" % table)]
                 if "person" not in have:
@@ -289,6 +295,24 @@ class Store:
         self.event(owner, "trust" if on else "untrust", other)
         return sorted(names)
 
+    def visibility(self, owner, default=None, client=None, name=None, show="keep"):
+        """Read or change who else sees this owner's sessions: `default` for all of them,
+        `show` (True, False, or None to follow the default again) for one session."""
+        with self.lock:
+            if default is not None:
+                self.db.execute("UPDATE owners SET show_default=? WHERE name=?", (1 if default else 0, owner))
+            if name is not None and show != "keep":
+                done = self.db.execute("UPDATE sessions SET shown=? WHERE owner=? AND client=? AND name=?",
+                                       (None if show is None else 1 if show else 0, owner, client, name)).rowcount
+                if not done:
+                    raise Refused(404, "no session %s" % label(owner, client, name))
+            self.db.commit()
+            base = bool(self.db.execute("SELECT show_default FROM owners WHERE name=?", (owner,)).fetchone()[0])
+        if default is not None or (name is not None and show != "keep"):
+            self.event(owner, "visibility", "default=%s %s show=%s" % (default, label(owner, client, name) if name else "", show))
+        mine = [item for item in self.sessions(viewer=owner) if item["owner"] == owner]
+        return {"default": base, "sessions": [{"label": item["label"], "public": item["public"]} for item in mine]}
+
     def set_owner(self, name, **fields):
         with self.lock:
             for key, value in fields.items():
@@ -376,15 +400,22 @@ class Store:
                             (owner, client, name))
             self.db.commit()
 
-    def sessions(self, everything=False, me=None):
+    def sessions(self, everything=False, me=None, viewer=None):
         """The list as shown: named sessions seen recently, passing ones while online, and
-        always the caller's own row (me = (owner, client, name))."""
+        always the caller's own row (me = (owner, client, name)). With `viewer` (an owner),
+        other owners' sessions are left out unless their owner lets others see them, and each
+        row says in `public` whether others see it."""
         now = time.time()
         with self.lock:
             rows = self.db.execute("SELECT * FROM sessions ORDER BY owner, client, name").fetchall()
+            open_by_default = {r["name"]: bool(r["show_default"]) for r in self.db.execute("SELECT name, show_default FROM owners")}
         out = []
         for row in rows:
             item = dict(row)
+            item["public"] = bool(row["shown"]) if row["shown"] is not None else open_by_default.get(row["owner"], False)
+            item.pop("shown")
+            if viewer is not None and row["owner"] != viewer and not item["public"]:
+                continue
             item["online"] = (not row["gone"]) and now - row["last_seen"] < ONLINE_SECS
             item["idle_secs"] = int(now - row["last_seen"])
             item["label"] = label(row["owner"], row["client"], row["name"])
@@ -419,8 +450,11 @@ class Store:
         if ":" in rest:
             client, rest = rest.split(":", 1)
         name = rest.strip()
-        everyone = self.sessions(everything=True)
-        recent = self.sessions()       # what the list shows; searched first
+        # A full address reaches any session, so a reply finds a sender that keeps itself off
+        # other people's lists; anything shorter is looked up only among what the sender can see.
+        seen_by = None if (owner and client) else sender_owner
+        everyone = self.sessions(everything=True, viewer=seen_by)
+        recent = self.sessions(viewer=sender_owner)       # what the list shows; searched first
 
         def pick(pool, exact):
             found = []
@@ -446,7 +480,8 @@ class Store:
             raise Refused(404, "no session matches %r; known sessions: %s" % (to, known))
         if len(found) > 1:
             raise Refused(409, "%r matches several sessions, use the full address: %s"
-                          % (to, ", ".join(item["label"] for item in found)))
+                          % (to, ", ".join(item["label"] for item in found
+                                           if item["owner"] == sender_owner or item["public"])))
         return found[0]["owner"], found[0]["client"], found[0]["name"]
 
     # ---- messages -----------------------------------------------------------
@@ -783,13 +818,23 @@ class Handler(BaseHTTPRequestHandler):
             me = None
             if req.get("as"):
                 me = (owner, clean_client(req.get("client")), clean_name(req.get("as"), "as"))
-            found = store.sessions(everything=bool(req.get("all")), me=me)
+            found = store.sessions(everything=bool(req.get("all")), me=me, viewer=owner)
             close = set(store.trusted(owner))
             for item in found:
                 item["trusted"] = item["owner"] in close
-                if item["owner"] != owner:
-                    item["ext_id"] = None
+                if item["owner"] != owner:      # where and on what a session runs is its owner's business
+                    item["ext_id"] = item["cwd"] = item["model"] = None
             return {"sessions": found, "now": time.time()}
+        if path == "/v1/visibility":
+            default = req.get("default")
+            if default is not None and not isinstance(default, bool):
+                raise Refused(400, "default is true or false")
+            if req.get("session") is not None:
+                show = req.get("show", "keep")
+                if show not in (True, False, None, "keep"):
+                    raise Refused(400, "show is true, false or null")
+                return store.visibility(owner, default, clean_client(req.get("client")), clean_name(req.get("session"), "session"), show)
+            return store.visibility(owner, default)
         if path == "/v1/invite":
             other = str(req.get("owner") or "").strip()
             as_person = bool(req.get("person"))
@@ -946,9 +991,9 @@ def main():
                                              "  [the person's own login]" if row["person"] else ""))
         elif args.cmd == "sessions":
             for item in store.sessions(everything=True):
-                print("%-7s %-34s %-18s %-6s last %s  %s" % (
+                print("%-7s %-34s %-18s %-6s last %s  %s%s" % (
                     "online" if item["online"] else "offline", item["label"], item["host"] or "",
-                    item["state"] or "", stamp(item["last_seen"]), item["note"] or ""))
+                    item["state"] or "", stamp(item["last_seen"]), "[public] " if item["public"] else "", item["note"] or ""))
         elif args.cmd == "forget":
             for text in args.labels:
                 owner_part, rest = text.split("/", 1)

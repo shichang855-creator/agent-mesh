@@ -358,6 +358,7 @@ button, input, textarea { font: inherit; color: inherit; border-radius: 0; -webk
       h("span", { class: s.online ? "mark on" : "mark" }),
       h("span", { class: "who" }, h("span", { class: "name", text: p.name }), h("span", { class: "tag", text: p.client }),
         s.trusted ? h("span", { class: "tag", text: "合作者" }) : null,
+        s.public && s.owner === auth.owner ? h("span", { class: "tag", text: "公开" }) : null,
         h("span", { class: "meta", text: meta })),
       s.waiting ? h("span", { class: "badge", text: String(s.waiting) }) : null);
   }

@@ -159,6 +159,8 @@ try:
     code, out, err = mesh("claude:cowork:c1", "who")
     check("the session goes offline when the MCP server ends", "○ alice/claude:cowork" in out, out)
 
+    code, out, err = mesh("cli:bob-laptop", "show", "--default", owner="bob")
+    check("mesh show --default opens all of an owner's sessions to others", code == 0 and "默认：公开" in out, out + err)
     code, out, err = mesh("cli:bob-laptop", "who", owner="bob")
     code2, out2, _ = mesh("cli:bob-laptop", "who", "-a", owner="bob")
     hub("forget", "alice/claude:spammer")
@@ -423,6 +425,7 @@ try:
     call("/v1/send", {"client": "claude", "as": "paper", "to": "bob/claude:acker", "body": "合作者发的"}, erin)
     status, got = call("/v1/wait", {"client": "claude", "as": "acker", "own_only": True, "timeout": 0.2}, bob_token)
     check("a collaborator's message counts for waking", got.get("unread_own") == 1, got)
+    call("/v1/visibility", {"default": True}, erin)
     code, out, err = mesh("claude:acker:k1", "who", owner="bob")
     check("the list marks a collaborator's sessions", any("erin/claude:paper" in line and "合作者" in line for line in out.splitlines()), out)
     code, out, err = mesh("claude:acker:k1", "hook", "claude-prompt", stdin="{}", owner="bob")
@@ -437,6 +440,42 @@ try:
     status, got = call("/v1/wait", {"client": "claude", "as": "acker", "own_only": True, "timeout": 0.2}, bob_token)
     check("removing the collaborator puts their messages back behind the owner", code == 0 and got.get("unread_own") == 0 and got.get("unread") == 1, (out, got))
     mesh("claude:acker:k1", "inbox", owner="bob")
+
+    # ---- who sees a session: nobody but its owner, until the owner shows it ----
+    call("/v1/visibility", {"default": False}, erin)
+    call("/v1/register", {"client": "claude", "as": "paper", "cwd": "/home/erin/secret-project", "model": "some-model"}, erin)
+    def bob_sees():
+        return {item["label"]: item for item in call("/v1/sessions", {"client": "claude", "as": "acker"}, bob_token)[1]["sessions"]}
+    check("another person's session is not in the list by default", "erin/claude:paper" not in bob_sees(), list(bob_sees()))
+    code, out, err = mesh("claude:acker:k1", "send", "paper", "找不到你", owner="bob")
+    check("nor found by its bare name, and the refusal does not name it", code == 1 and "no session matches" in err and "erin" not in err, out + err)
+    code, out, err = mesh("claude:acker:k1", "send", "erin/claude:paper", "知道完整地址就能回", owner="bob")
+    check("its full address still reaches it, so a reply to a hidden sender works", code == 0 and "erin/claude:paper" in out, out + err)
+    status, got = call("/v1/visibility", {"client": "claude", "session": "paper", "show": True}, erin)
+    check("the owner shows one session", status == 200 and got["default"] is False and {"label": "erin/claude:paper", "public": True} in got["sessions"], got)
+    seen = bob_sees().get("erin/claude:paper") or {}
+    check("then others see it, without where it runs or on what", seen.get("public") is True and seen.get("cwd") is None and seen.get("model") is None and seen.get("ext_id") is None, seen)
+    status, got = call("/v1/visibility", {"client": "claude", "session": "paper", "show": False}, erin)
+    check("and hides it again", "erin/claude:paper" not in bob_sees(), got)
+    call("/v1/visibility", {"default": True}, erin)
+    check("a session with its own setting keeps it when the default changes", "erin/claude:paper" not in bob_sees(), list(bob_sees()))
+    call("/v1/visibility", {"client": "claude", "session": "paper", "show": None}, erin)
+    check("and follows the default once that setting is dropped", "erin/claude:paper" in bob_sees(), list(bob_sees()))
+    status, got = call("/v1/visibility", {"client": "claude", "session": "no-such", "show": True}, erin)
+    check("showing a session that does not exist is refused", status == 404, got)
+    def erin_sees():
+        return [item["label"] for item in call("/v1/sessions", {"client": "claude", "as": "paper"}, erin)[1]["sessions"]]
+    code, out, err = mesh("claude:acker:k1", "hide", owner="bob")
+    check("mesh hide takes the session it runs in off other people's lists",
+          code == 0 and "隐藏" in out and "bob/claude:acker" not in erin_sees() and "bob/claude:ms4" in erin_sees(), out + err)
+    code, out, err = mesh("claude:acker:k1", "who", owner="bob")
+    mine = {line.split()[1]: line for line in out.splitlines() if line[:1] in "●○"}
+    check("the owner's own list still has it, and marks the ones others can see",
+          "公开" not in mine.get("bob/claude:acker", "公开") and "公开" in mine.get("bob/claude:ms4", ""), out)
+    code, out, err = mesh("claude:ms4:c2", "show", "claude:acker", owner="bob")
+    check("mesh show NAME puts a named session back", code == 0 and "bob/claude:acker" in erin_sees(), out + err)
+    code, out, err = mesh("cli:bob-laptop", "hide", owner="bob")
+    check("outside a session mesh hide asks which one", code == 1 and "哪个会话" in err, out + err)
 
     # without /proc (macOS): the same process facts must come out of `ps`
     probe = ("import json, os, mesh; print(json.dumps([[p for p, _ in mesh.parents()], "
